@@ -1,8 +1,11 @@
 import re
+import json
 from pathlib import Path
 import argparse
 from typing import Any
 import sys
+import logging
+logger = logging.getLogger(__name__)
 
 # Docling related imports.
 from docling.datamodel.base_models import InputFormat
@@ -74,6 +77,7 @@ def get_pdf_page_count(pdf_path: Path) -> int:
 def split_pdf_pages(pdf_path: Path, output_dir: Path) -> list[Path]:
     """
     Split a PDF into one-page PDFs and return the generated files.
+    Each page is stored in its own folder.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -81,10 +85,12 @@ def split_pdf_pages(pdf_path: Path, output_dir: Path) -> list[Path]:
 
     with fitz.open(pdf_path) as src_doc:
         for page_num in range(src_doc.page_count):
-            output_file = (
-                output_dir
-                / f"{pdf_path.stem}_page_{page_num + 1:04d}.pdf"
-            )
+            page_name = f"{pdf_path.stem}_page_{page_num + 1:04d}"
+
+            page_dir = output_dir / page_name
+            page_dir.mkdir(parents=True, exist_ok=True)
+
+            output_file = page_dir / f"{page_name}.pdf"
 
             with fitz.open() as dst_doc:
                 dst_doc.insert_pdf(
@@ -110,8 +116,10 @@ def create_docling_converter(
 
     pipeline_options = PdfPipelineOptions(
         generate_picture_images=True,
-        images_scale=2.0,
+        generate_page_images=True,
+        images_scale=1.0, # scale 1.0 ~ 72 DPI, scale 2.0 ~ 144 DPI
         do_ocr=not no_ocr,
+        #do_table_structure=True,
     )
 
     pipeline_options.accelerator_options = AcceleratorOptions(
@@ -267,50 +275,54 @@ def main() -> int:
         )
         
         script_stem = Path(__file__).stem
-        report_path = output_dir / f"{script_stem}_report.txt"
+        log_file = output_dir / f"{script_stem}.log"
 
-        #with tee_output_to_file(report_path):
-        print()
-        print("PDF file: ", end="")
-        print(pdf_path)
-        print(f"Pages: {total_pages}")
-        print(f"Range: {page_range[0]} - {page_range[1]}" if page_range is not None else "Range: all")
-        print("OCR: disabled" if args.no_ocr else "OCR: enabled")
-        print(f"Working threads: {args.threads}")
-        print()
-        pages_dir = output_dir / "pages"
+        logging.basicConfig(
+            level=logging.WARNING,
+            #format="%(asctime)s %(levelname)s %(name)s - %(message)s",
+            format="%(message)s",
+            handlers=[
+                logging.StreamHandler(),
+                logging.FileHandler(log_file, mode="w", encoding="utf-8"),
+            ],
+        )
+        logger.setLevel(logging.INFO)
+        logging.getLogger("docling").setLevel(logging.WARNING)
+
+        logger.info("")
+        logger.info(f"PDF file: {pdf_path}")
+        logger.info(f"Pages: {total_pages}")
+        logger.info(f"Range: {page_range[0]} - {page_range[1]}" if page_range is not None else "Range: all")
+        logger.info("OCR: disabled" if args.no_ocr else "OCR: enabled")
+        logger.info(f"Working threads: {args.threads}")
+        logger.info("")
+
+        pages_dir = output_dir / "Pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
 
-        pages_dir = output_dir / "pages"
-        pages_dir.mkdir(parents=True, exist_ok=True)
-
-        print("Splitting PDF...")
-        print()
-
+        logger.info("Splitting PDF...")
         page_pdfs = split_pdf_pages(pdf_path, pages_dir)
+        logger.info(f"Generated {len(page_pdfs)} page PDFs")
 
-        print("Initializing Docling...")
-        print()
+        logger.info("Initializing Docling...")
 
         converter = create_docling_converter(
             no_ocr=args.no_ocr,
             parallel_threads=threads,
         )
 
-        print(f"Generated {len(page_pdfs)} page PDFs")
-        print()
-
         for page_index, page_pdf in enumerate(page_pdfs, start=1):
 
-            print(
-                f"Processing page {page_index}/{len(page_pdfs)} "
-                f"({page_pdf.name})"
-            )
+            logger.info("")
+            logger.info("Processing page %d/%d...", page_index, len(page_pdfs))
 
             doc = pdf_to_docling_document(
                 page_pdf,
                 converter,
             )
+            #doc_dict = doc.export_to_dict()
+            #doc_dict["physical_page"] = page_index
+            #doc_dict["printed_page"] = ""
 
             json_path = page_pdf.with_suffix(".json")
 
@@ -318,13 +330,37 @@ def main() -> int:
                 json_path,
                 image_mode=ImageRefMode.REFERENCED,
             )
-            
+
+            #page = doc.pages.get(1)
+            #image_path = page_pdf.with_suffix(".png")
+            #page.image.pil_image.save(image_path, format="PNG")
+
+            # Export page image at medium resolution
+            #with fitz.open(page_pdf) as pdf_doc:
+            #    page = pdf_doc[0]
+            #    pix = page.get_pixmap(dpi=100)
+
+            #    image_path = page_pdf.with_suffix(".png")
+            #    pix.save(image_path)
+
     except (FileNotFoundError, ValueError) as exc:
-        print(f"Validation error: {exc}", file=sys.stderr)
+        logger.info("")
+        logger.error("Validation error: %s", exc)
+        logger.info(f"See {log_file}.")
+        logger.info("")
         return 1
+
     except Exception as exc:
-        print(f"Error during conversion with Docling: {exc}", file=sys.stderr)
+        logger.info("")
+        logger.error("Error during conversion with Docling: %s", exc)
+        logger.info(f"See {log_file}.")
+        logger.info("")
         return 2
+
+    logger.info("")
+    logger.info("Conversion completed SUCCESSFULLY.")
+    logger.info(f"See {log_file}.")
+    logger.info("")
 
     return 0
 
@@ -334,3 +370,76 @@ Entry point
 '''
 if __name__ == "__main__":
     sys.exit(main())
+
+'''
+{
+  "type":"page", 
+  {
+    "physical_page": 5,
+    "printed_page": "",
+    {
+        "type":"text",
+        "text": "",
+        {
+            "type":"footnote",
+            "text":""
+        },
+        {
+            "type":"footnote",
+            "text":""
+        },
+    },
+    {
+        "type": "image",
+        {
+            "url": "",
+            {
+                "type":"caption",
+                {
+                    "type":"footnote",
+                    "text":""
+                },
+                {
+                    "type":"footnote",
+                    "text":""
+                },
+            }
+        }        
+    },
+    {
+        "type": "table",
+        {
+            "url": "",
+            {
+                "type":"caption",
+                {
+                    "type":"footnote",
+                    "text":""
+                },
+                {
+                    "type":"footnote",
+                    "text":""
+                },
+            },
+            {
+                "type":"footnote",
+                "text":""
+            },
+            {
+                "type":"footnote",
+                "text":""
+            },
+        }
+    },
+    {
+        "type": "section_header",
+        "title":"",
+        "level"; 0,
+        
+    }
+  }
+}
+
+
+
+'''

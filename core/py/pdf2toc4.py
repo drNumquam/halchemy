@@ -568,6 +568,8 @@ def main() -> int:
 
         if LLM_PROVIDER == "qwen":
             asyncio.run(process_pages())
+            toc_lines = update_pages_and_write_toc(page_pdfs)
+            logger.info("Generated %d total TOC entries", len(toc_lines))
         else:
             from copilot import CopilotClient
 
@@ -577,6 +579,8 @@ def main() -> int:
                         await process_pages(session)
 
             asyncio.run(process_with_copilot())
+            toc_lines = update_pages_and_write_toc(page_pdfs)
+            logger.info("Generated %d total TOC entries", len(toc_lines))
 
     except (FileNotFoundError, ValueError) as exc:
         logger.info("")

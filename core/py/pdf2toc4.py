@@ -5,6 +5,8 @@ import argparse
 from typing import Any
 import sys
 import logging
+import asyncio
+import base64
 logger = logging.getLogger(__name__)
 
 # Docling related imports.
@@ -103,6 +105,14 @@ def split_pdf_pages(pdf_path: Path, output_dir: Path) -> list[Path]:
             generated_files.append(output_file)
 
     return generated_files
+
+
+def render_page_image(pdf_path: Path) -> Path:
+    """Render the single-page PDF as a PNG for multimodal LLM input."""
+    image_path = pdf_path.with_suffix(".png")
+    with fitz.open(pdf_path) as pdf_doc:
+        pdf_doc[0].get_pixmap(dpi=144).save(image_path)
+    return image_path
 
 
 
@@ -259,6 +269,14 @@ def validate_inputs(
 '''
 LLM
 '''
+
+# Configurazione allineata a toc2ranks.py. Per Inkling, il client Copilot
+# usa il nome modello indicato qui sotto.
+LLM_PROVIDER = "qwen"  # "qwen", "copilot" oppure "inkling"
+QWEN_BASE_URL = "http://localhost:1234/v1"
+QWEN_MODEL_NAME = "qwen/qwen3.5-9b"
+COPILOT_MODEL_NAME = "auto"
+INKLING_MODEL_NAME = "inkling-2-mini"
 
 '''
 {
@@ -484,11 +502,87 @@ Return valid JSON only.
 """
 
 
+def init_llm_client() -> str:
+    if LLM_PROVIDER == "qwen":
+        import httpx
+        from openai import OpenAI
+
+        global client
+        client = OpenAI(
+            base_url=QWEN_BASE_URL,
+            api_key="lm-studio",
+            timeout=600.0,
+            http_client=httpx.Client(trust_env=False, timeout=600.0),
+        )
+        return QWEN_MODEL_NAME
+    if LLM_PROVIDER == "copilot":
+        return COPILOT_MODEL_NAME
+    if LLM_PROVIDER == "inkling":
+        return INKLING_MODEL_NAME
+    raise ValueError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
+
+
+client = None
+
+
+def call_qwen_llm(image_path: Path, model_name: str) -> str:
+    if client is None:
+        raise RuntimeError("The Qwen client is not configured.")
+    image_data = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    response = client.chat.completions.create(
+        model=model_name,
+        messages=[
+            {"role": "system", "content": PROMPT},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Analyze this PDF page image."},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{image_data}"},
+                    },
+                ],
+            },
+        ],
+        temperature=0.1,
+        max_tokens=8192,
+        stream=False,
+    )
+    first_choice, *_ = response.choices
+    return re.sub(
+        r"<think>.*?</think>",
+        "",
+        first_choice.message.content or "",
+        flags=re.DOTALL,
+    ).strip()
+
+
+async def call_llm(image_path: Path, model_name: str, copilot_session=None) -> str:
+    if LLM_PROVIDER == "qwen":
+        return await asyncio.to_thread(call_qwen_llm, image_path, model_name)
+
+    if copilot_session is None:
+        raise RuntimeError("The GitHub Copilot session has not been initialized.")
+    response = await copilot_session.send_and_wait(
+        "Analyze this PDF page image.\n\n" + PROMPT,
+        attachments=[{"type": "file", "path": str(image_path.resolve())}],
+    )
+    if response is None or not response.data.content:
+        raise RuntimeError("GitHub Copilot returned no content.")
+    return re.sub(
+        r"<think>.*?</think>",
+        "",
+        response.data.content,
+        flags=re.DOTALL,
+    ).strip()
+
+
 '''
 Main
 '''
 def main() -> int:
     args = parse_args()
+    log_file = None
     try:
         pdf_path, output_dir, page_range, threads, total_pages = validate_inputs(
             pdf_raw=args.pdf,
@@ -520,6 +614,9 @@ def main() -> int:
         logger.info(f"Working threads: {args.threads}")
         logger.info("")
 
+        model_name = init_llm_client()
+        logger.info(f"LLM provider: {LLM_PROVIDER} ({model_name})")
+
         pages_dir = output_dir / "Pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
 
@@ -534,49 +631,61 @@ def main() -> int:
             parallel_threads=threads,
         )
 
-        for page_index, page_pdf in enumerate(page_pdfs, start=1):
+        async def process_pages(copilot_session=None) -> None:
+            for page_index, page_pdf in enumerate(page_pdfs, start=1):
+                logger.info("")
+                logger.info("Processing page %d/%d...", page_index, len(page_pdfs))
 
-            logger.info("")
-            logger.info("Processing page %d/%d...", page_index, len(page_pdfs))
+                doc = pdf_to_docling_document(
+                    page_pdf,
+                    converter,
+                )
+                json_path = page_pdf.with_suffix(".json")
+                doc.save_as_json(
+                    json_path,
+                    image_mode=ImageRefMode.REFERENCED,
+                )
 
-            doc = pdf_to_docling_document(
-                page_pdf,
-                converter,
-            )
-            #doc_dict = doc.export_to_dict()
-            #doc_dict["physical_page"] = page_index
-            #doc_dict["printed_page"] = ""
+                image_path = render_page_image(page_pdf)
+                llm_response = await call_llm(image_path, model_name, copilot_session)
+                llm_json_path = page_pdf.with_name(f"{page_pdf.stem}_llm.json")
+                try:
+                    parsed_response = json.loads(llm_response)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"LLM returned invalid JSON for page {page_index}: {exc}"
+                    ) from exc
+                llm_json_path.write_text(
+                    json.dumps(parsed_response, indent=2, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                logger.info("Saved LLM page structure to %s", llm_json_path)
 
-            json_path = page_pdf.with_suffix(".json")
+        if LLM_PROVIDER == "qwen":
+            asyncio.run(process_pages())
+        else:
+            from copilot import CopilotClient
 
-            doc.save_as_json(
-                json_path,
-                image_mode=ImageRefMode.REFERENCED,
-            )
+            async def process_with_copilot() -> None:
+                async with CopilotClient() as copilot_client:
+                    async with await copilot_client.create_session(model=model_name) as session:
+                        await process_pages(session)
 
-            #page = doc.pages.get(1)
-            #image_path = page_pdf.with_suffix(".png")
-            #page.image.pil_image.save(image_path, format="PNG")
-
-            # Export page image at medium resolution
-            #with fitz.open(page_pdf) as pdf_doc:
-            #    page = pdf_doc[0]
-            #    pix = page.get_pixmap(dpi=100)
-
-            #    image_path = page_pdf.with_suffix(".png")
-            #    pix.save(image_path)
+            asyncio.run(process_with_copilot())
 
     except (FileNotFoundError, ValueError) as exc:
         logger.info("")
         logger.error("Validation error: %s", exc)
-        logger.info(f"See {log_file}.")
+        if log_file is not None:
+            logger.info(f"See {log_file}.")
         logger.info("")
         return 1
 
     except Exception as exc:
         logger.info("")
-        logger.error("Error during conversion with Docling: %s", exc)
-        logger.info(f"See {log_file}.")
+        logger.error("Error during conversion with Docling or LLM: %s", exc)
+        if log_file is not None:
+            logger.info(f"See {log_file}.")
         logger.info("")
         return 2
 

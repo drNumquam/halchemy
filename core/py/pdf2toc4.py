@@ -236,6 +236,80 @@ QWEN_MODEL_NAME = "qwen/qwen3.5-9b"
 COPILOT_MODEL_NAME = "auto"
 INKLING_MODEL_NAME = "inkling-2-mini"
 
+# Expected JSON structure returned by the LLM:
+# {
+#     "type": "page",
+#     "physical_page": 0,
+#     "printed_page": "",
+#     "body": [
+#         {
+#             "type": "section_header",
+#             "title": "",
+#             "level": 0,
+#             "bbox": [0, 0, 0, 0],
+#             "footnotes": [
+#                 {
+#                     "type": "footnote",
+#                     "text": ""
+#                 }
+#             ]
+#         },
+#         {
+#             "type": "text",
+#             "text": "",
+#             "bbox": [0, 0, 0, 0],
+#             "footnotes": [
+#                 {
+#                     "type": "footnote",
+#                     "text": ""
+#                 }
+#             ]
+#         },
+#         {
+#             "type": "image",
+#             "url": "",
+#             "bbox": [0, 0, 0, 0],
+#             "caption": {
+#                 "type": "caption",
+#                 "text": "",
+#                 "footnotes": [
+#                     {
+#                         "type": "footnote",
+#                         "text": ""
+#                     }
+#                 ]
+#             },
+#             "footnotes": [
+#                 {
+#                     "type": "footnote",
+#                     "text": ""
+#                 }
+#             ]
+#         },
+#         {
+#             "type": "table",
+#             "url": "",
+#             "bbox": [0, 0, 0, 0],
+#             "caption": {
+#                 "type": "caption",
+#                 "text": "",
+#                 "footnotes": [
+#                     {
+#                         "type": "footnote",
+#                         "text": ""
+#                     }
+#                 ]
+#             },
+#             "footnotes": [
+#                 {
+#                     "type": "footnote",
+#                     "text": ""
+#                 }
+#             ]
+#         }
+#     ]
+# }
+
 PROMPT = """
 Analyze the provided PDF page image and return ONLY a valid JSON object matching exactly the provided schema.
 
@@ -304,7 +378,7 @@ For text objects, text.text must contain the full text of the corresponding text
 Preserve bullets, numbering, special characters, references, units, register names, code snippets, URLs, table references, and figure references.
 Do not omit repetitive text.
 
-A text object represents a semantic text block. Create a new text object when a section header, image, or table is encountered, there is a major layout change, or the text clearly belongs to a different block.
+A text object represents a semantic text block. Create a new text object when a section header, image, or table is encountered, there is a major layout change, or the text clearly belongs to a different semantic block.
 The text contained in a text object must correspond only to the area covered by its bbox.
 
 A bbox must be [left, top, right, bottom]. Coordinates refer to the entire page image.

@@ -11,14 +11,13 @@ import math
 
 logger = logging.getLogger(__name__)
 
-# Docling related imports.
-from docling.datamodel.base_models import InputFormat
-from docling.datamodel.pipeline_options import HeadingHierarchyOptions, PdfPipelineOptions
-from docling.datamodel.accelerator_options import AcceleratorOptions, AcceleratorDevice
-from docling.document_converter import DocumentConverter, PdfFormatOption
-from docling_core.types.doc import ImageRefMode, DoclingDocument
+# Docling-related imports are intentionally disabled; PDF rendering uses PyMuPDF.
+# from docling.datamodel.base_models import InputFormat
+# from docling.datamodel.pipeline_options import HeadingHierarchyOptions, PdfPipelineOptions
+# from docling.datamodel.accelerator_options import AcceleratorOptions, AcceleratorDevice
+# from docling.document_converter import DocumentConverter, PdfFormatOption
+# from docling_core.types.doc import ImageRefMode, DoclingDocument
 
-# PyMuPDF related imports.
 import pymupdf as fitz
 
 
@@ -56,27 +55,34 @@ def get_pdf_page_count(pdf_path: Path) -> int:
         raise ValueError(f"Unable to read the PDF '{pdf_path}': {exc}") from exc
 
 
-def split_pdf_pages(pdf_path: Path, output_dir: Path) -> list[Path]:
-    """Split a PDF into one-page PDFs; each page is stored in its own folder."""
+def split_pdf_pages(
+    pdf_path: Path,
+    output_dir: Path,
+    page_range: tuple[int, int],
+) -> list[tuple[int, Path]]:
+    """Split the selected physical pages into one-page PDFs."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    generated_files: list[Path] = []
+    generated_files: list[tuple[int, Path]] = []
+    start_page, end_page = page_range
     with fitz.open(pdf_path) as src_doc:
-        for page_num in range(src_doc.page_count):
-            page_name = f"{pdf_path.stem}_page_{page_num + 1:04d}"
+        for physical_page in range(start_page, end_page + 1):
+            page_num = physical_page - 1
+            page_name = f"{pdf_path.stem}_page_{physical_page:04d}"
             page_dir = output_dir / page_name
             page_dir.mkdir(parents=True, exist_ok=True)
             output_file = page_dir / f"{page_name}.pdf"
             with fitz.open() as dst_doc:
                 dst_doc.insert_pdf(src_doc, from_page=page_num, to_page=page_num)
                 dst_doc.save(output_file)
-            generated_files.append(output_file)
+            generated_files.append((physical_page, output_file))
     return generated_files
 
 
 def render_page_image(pdf_path: Path) -> Path:
-    """Render the single-page PDF as a PNG for multimodal LLM input."""
+    """Render a single-page PDF as a medium-resolution PNG for LLM input."""
     image_path = pdf_path.with_suffix(".png")
     with fitz.open(pdf_path) as pdf_doc:
+        # 144 DPI provides a useful balance between legibility and image size.
         pdf_doc[0].get_pixmap(dpi=144).save(image_path)
     return image_path
 
@@ -147,44 +153,13 @@ def save_bbox_artifacts(
 
 
 '''
-Docling
+Docling conversion (disabled)
 '''
-def create_docling_converter(
-    no_ocr: bool = False,
-    parallel_threads: int = 1,
-) -> DocumentConverter:
-    pipeline_options = PdfPipelineOptions(
-        generate_picture_images=True,
-        generate_page_images=True,
-        images_scale=1.0,
-        do_ocr=not no_ocr,
-    )
-    pipeline_options.accelerator_options = AcceleratorOptions(
-        num_threads=parallel_threads,
-        device=AcceleratorDevice.AUTO,
-    )
-    pipeline_options.heading_hierarchy_options = HeadingHierarchyOptions(
-        enabled=True,
-        use_bookmarks=True,
-        use_numbering=True,
-        use_style=True,
-    )
-    return DocumentConverter(
-        format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)},
-        show_progress=True,
-    )
-
-
-def pdf_to_docling_document(
-    pdf_path: Path,
-    converter: DocumentConverter,
-    page_range: tuple[int, int] | None = None,
-) -> DoclingDocument:
-    if page_range is not None:
-        conv_result = converter.convert(source=str(pdf_path), page_range=page_range)
-    else:
-        conv_result = converter.convert(source=str(pdf_path))
-    return conv_result.document
+# def create_docling_converter(...):
+#     ...
+#
+# def pdf_to_docling_document(...):
+#     ...
 
 
 '''
@@ -192,7 +167,7 @@ Command line args
 '''
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Export a PDF (or a range of pages) to a complete JSON and TOC using Docling."
+        description="Render PDF pages to PNG and export their structure as JSON."
     )
     parser.add_argument("--pdf", required=True, help="Full path of the input PDF file.")
     parser.add_argument(
@@ -200,16 +175,11 @@ def parse_args() -> argparse.Namespace:
         help="Destination folder where the resulting JSON, TOC, and artifacts will be saved.",
     )
     parser.add_argument(
-        "--range", nargs=2, type=int, metavar=("MIN", "MAX"), default=None,
-        help="Start and end page (1-based, inclusive), e.g. --range 2 6. If omitted, the whole PDF is processed.",
-    )
-    parser.add_argument(
-        "--no-ocr", action="store_true", default=False,
-        help="Disable OCR if the input PDF is entirely native (not scanned).",
-    )
-    parser.add_argument(
-        "--threads", type=int, default=1,
-        help="Number of parallel working threads to speed up Docling: default 1, up to 4.",
+        "--range", nargs="+", type=int, metavar="PAGE", default=None,
+        help=(
+            "Physical page range (1-based, inclusive): use --range START END, "
+            "or --range START to process from START through the final page."
+        ),
     )
     return parser.parse_args()
 
@@ -218,8 +188,7 @@ def validate_inputs(
     pdf_raw: str,
     output_raw: str,
     range_values: list[int] | None,
-    threads_value: int,
-) -> tuple[Path, Path, tuple[int, int] | None, int, int]:
+) -> tuple[Path, Path, tuple[int, int] | None, int]:
     pdf_path = Path(pdf_raw).expanduser().resolve()
     if not pdf_path.exists():
         raise FileNotFoundError(f"The PDF file does not exist: {pdf_path}")
@@ -231,11 +200,16 @@ def validate_inputs(
     total_pages = get_pdf_page_count(pdf_path)
     validated_range: tuple[int, int] | None = None
     if range_values is not None:
-        if len(range_values) != 2:
-            raise ValueError("--range requires exactly two integers: min max (e.g. --range 1 5).")
-        start_page, end_page = range_values
+        if len(range_values) not in (1, 2):
+            raise ValueError("--range requires one or two integers: start [end] (e.g. --range 2 6).")
+        start_page = range_values[0]
+        end_page = range_values[1] if len(range_values) == 2 else total_pages
         if start_page < 1:
             raise ValueError(f"The start page (min={start_page}) must be greater than or equal to 1.")
+        if start_page > total_pages:
+            raise ValueError(
+                f"The start page (min={start_page}) exceeds the total number of pages in the PDF ({total_pages})."
+            )
         if end_page < 1:
             raise ValueError(f"The end page (max={end_page}) must be greater than or equal to 1.")
         if start_page > end_page:
@@ -250,9 +224,7 @@ def validate_inputs(
     if output_dir.exists() and not output_dir.is_dir():
         raise ValueError(f"The --output path already exists but is not a folder: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
-    if threads_value < 1 or threads_value > 4:
-        raise ValueError("Invalid threads number: default is 1, maximum value is 4.")
-    return pdf_path, output_dir, validated_range, threads_value, total_pages
+    return pdf_path, output_dir, validated_range, total_pages
 
 
 '''
@@ -332,7 +304,7 @@ For text objects, text.text must contain the full text of the corresponding text
 Preserve bullets, numbering, special characters, references, units, register names, code snippets, URLs, table references, and figure references.
 Do not omit repetitive text.
 
-A text object represents a semantic text block. Create a new text object when a section header, image, or table is encountered, there is a major layout change, or the text clearly belongs to a different topic. Keep consecutive paragraphs, bullet lists, explanatory text following a bullet list, and notes belonging to the same discussion together.
+A text object represents a semantic text block. Create a new text object when a section header, image, or table is encountered, there is a major layout change, or the text clearly belongs to a different block.
 The text contained in a text object must correspond only to the area covered by its bbox.
 
 A bbox must be [left, top, right, bottom]. Coordinates refer to the entire page image.
@@ -411,11 +383,10 @@ def main() -> int:
     args = parse_args()
     log_file = None
     try:
-        pdf_path, output_dir, page_range, threads, total_pages = validate_inputs(
+        pdf_path, output_dir, page_range, total_pages = validate_inputs(
             pdf_raw=args.pdf,
             output_raw=args.output,
             range_values=args.range,
-            threads_value=args.threads,
         )
         script_stem = Path(__file__).stem
         log_file = output_dir / f"{script_stem}.log"
@@ -428,41 +399,33 @@ def main() -> int:
             ],
         )
         logger.setLevel(logging.INFO)
-        logging.getLogger("docling").setLevel(logging.WARNING)
 
         logger.info("")
-        logger.info(f"PDF file: {pdf_path}")
-        logger.info(f"Pages: {total_pages}")
-        logger.info(f"Range: {page_range[0]} - {page_range[1]}" if page_range is not None else "Range: all")
-        logger.info("OCR: disabled" if args.no_ocr else "OCR: enabled")
-        logger.info(f"Working threads: {args.threads}")
-        logger.info("")
+        logger.info("PDF file: %s", pdf_path)
+        logger.info("Pages: %d", total_pages)
+        logger.info("Range: %d - %d" % page_range if page_range is not None else "Range: all")
 
         model_name = init_llm_client()
-        logger.info(f"LLM provider: {LLM_PROVIDER} ({model_name})")
+        logger.info("LLM provider: %s (%s)", LLM_PROVIDER, model_name)
         pages_dir = output_dir / "Pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
-        logger.info("Splitting PDF...")
-        page_pdfs = split_pdf_pages(pdf_path, pages_dir)
-        logger.info(f"Generated {len(page_pdfs)} page PDFs")
-        logger.info("Initializing Docling...")
-        converter = create_docling_converter(no_ocr=args.no_ocr, parallel_threads=threads)
+        selected_range = page_range or (1, total_pages)
+        logger.info("Splitting selected PDF pages...")
+        page_pdfs = split_pdf_pages(pdf_path, pages_dir, selected_range)
+        logger.info("Generated %d one-page PDFs", len(page_pdfs))
 
         async def process_pages(copilot_session=None) -> None:
-            for page_index, page_pdf in enumerate(page_pdfs, start=1):
+            for page_index, (physical_page, page_pdf) in enumerate(page_pdfs, start=1):
                 logger.info("")
-                logger.info("Processing page %d/%d...", page_index, len(page_pdfs))
-                doc = pdf_to_docling_document(page_pdf, converter)
-                json_path = page_pdf.with_suffix(".json")
-                doc.save_as_json(json_path, image_mode=ImageRefMode.REFERENCED)
-
+                logger.info("Processing physical page %d (%d/%d)...", physical_page, page_index, len(page_pdfs))
                 image_path = render_page_image(page_pdf)
+                logger.info("Rendered page PNG to %s", image_path)
                 llm_response = await call_llm(image_path, model_name, copilot_session)
                 llm_json_path = page_pdf.with_name(f"{page_pdf.stem}_llm.json")
                 try:
                     parsed_response = json.loads(llm_response)
                 except json.JSONDecodeError as exc:
-                    raise ValueError(f"LLM returned invalid JSON for page {page_index}: {exc}") from exc
+                    raise ValueError(f"LLM returned invalid JSON for physical page {physical_page}: {exc}") from exc
 
                 save_bbox_artifacts(parsed_response, image_path, output_dir, page_pdf.stem)
                 llm_json_path.write_text(
@@ -487,20 +450,20 @@ def main() -> int:
         logger.info("")
         logger.error("Validation error: %s", exc)
         if log_file is not None:
-            logger.info(f"See {log_file}.")
+            logger.info("See %s.", log_file)
         logger.info("")
         return 1
     except Exception as exc:
         logger.info("")
-        logger.error("Error during conversion with Docling or LLM: %s", exc)
+        logger.error("Error during conversion with LLM: %s", exc)
         if log_file is not None:
-            logger.info(f"See {log_file}.")
+            logger.info("See %s.", log_file)
         logger.info("")
         return 2
 
     logger.info("")
     logger.info("Conversion completed SUCCESSFULLY.")
-    logger.info(f"See {log_file}.")
+    logger.info("See %s.", log_file)
     logger.info("")
     return 0
 

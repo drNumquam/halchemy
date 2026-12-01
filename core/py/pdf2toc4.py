@@ -249,6 +249,7 @@ Expected JSON schema:
     "body": [
         {
             "type": "section_header",
+            "id": 0,
             "title": "",
             "level": 0,
             "bbox": [0, 0, 0, 0],
@@ -336,6 +337,7 @@ If hierarchy is unclear, use the most likely level.
 Do NOT populate:
 - physical_page
 - url
+- section_header id (leave id at 0, and keep physical_page and url as in schema).
 
 Create:
 - one section_header for every visible heading or subheading

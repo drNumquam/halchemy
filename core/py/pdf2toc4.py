@@ -4,21 +4,13 @@ from pathlib import Path
 import argparse
 from typing import Any
 import sys
-import logging
+import pymupdf as fitz
 import asyncio
 import base64
 import math
-
+import logging
 logger = logging.getLogger(__name__)
 
-# Docling-related imports are intentionally disabled; PDF rendering uses PyMuPDF.
-# from docling.datamodel.base_models import InputFormat
-# from docling.datamodel.pipeline_options import HeadingHierarchyOptions, PdfPipelineOptions
-# from docling.datamodel.accelerator_options import AcceleratorOptions, AcceleratorDevice
-# from docling.document_converter import DocumentConverter, PdfFormatOption
-# from docling_core.types.doc import ImageRefMode, DoclingDocument
-
-import pymupdf as fitz
 
 
 '''
@@ -101,13 +93,26 @@ def _valid_bbox(bbox: Any) -> tuple[int, int, int, int] | None:
     return left, top, right, bottom
 
 
+def _bbox_to_pdf_rect(bbox: tuple[int, int, int, int], pdf_w: float, pdf_h: float) -> fitz.Rect:
+    """Convert an LLM bbox (either PDF points or 0-1000 normalized) to a fitz.Rect."""
+    left, top, right, bottom = bbox
+    if right <= pdf_w + 15 and bottom <= pdf_h + 15:
+        return fitz.Rect(left, top, right, bottom)
+    return fitz.Rect(
+        left * pdf_w / 1000.0,
+        top * pdf_h / 1000.0,
+        right * pdf_w / 1000.0,
+        bottom * pdf_h / 1000.0,
+    )
+
+
 def save_bbox_artifacts(
     page_structure: Any,
     page_image: Path,
-    output_dir: Path,
+    page_pdf: Path,
     page_stem: str,
 ) -> None:
-    """Crop LLM-detected images/tables from the rendered page and set their URLs."""
+    """Crop LLM-detected images/tables using general PDF geometry and neighbor boundaries."""
     if not isinstance(page_structure, dict):
         return
     body = page_structure.get("body")
@@ -116,50 +121,118 @@ def save_bbox_artifacts(
 
     from PIL import Image
 
-    image_dir = output_dir / "artifacts" / "images"
-    table_dir = output_dir / "artifacts" / "tables"
-    with Image.open(page_image) as source_image:
-        source_image = source_image.convert("RGB")
-        counters = {"image": 0, "table": 0}
+    page_dir = page_image.parent
+    image_dir = page_dir / "artifacts" / "images"
+    table_dir = page_dir / "artifacts" / "tables"
+
+    with fitz.open(page_pdf) as pdf_doc:
+        pdf_page = pdf_doc[0]
+        pdf_w, pdf_h = pdf_page.rect.width, pdf_page.rect.height
+
+        # 1. Pre-calcola i rettangoli PDF di tutti gli elementi del body per usarli come barriere reciproche
+        item_rects: list[fitz.Rect | None] = []
         for item in body:
-            if not isinstance(item, dict):
-                continue
-            item_type = item.get("type")
-            if item_type not in counters:
-                continue
-            bbox = _valid_bbox(item.get("bbox"))
-            if bbox is None:
-                logger.warning("Skipping %s with invalid bbox on %s", item_type, page_stem)
-                continue
+            if isinstance(item, dict):
+                b = _valid_bbox(item.get("bbox"))
+                item_rects.append(_bbox_to_pdf_rect(b, pdf_w, pdf_h) if b is not None else None)
+            else:
+                item_rects.append(None)
 
-            left, top, right, bottom = bbox
-            left = max(0, min(left, source_image.width))
-            right = max(0, min(right, source_image.width))
-            top = max(0, min(top, source_image.height))
-            bottom = max(0, min(bottom, source_image.height))
-            if right <= left or bottom <= top:
-                logger.warning("Skipping %s with bbox outside page on %s", item_type, page_stem)
-                continue
+        # 2. Raccoglie la geometria reale della pagina PDF (testo, vettori, immagini raster)
+        text_rects = [fitz.Rect(b[:4]) for b in pdf_page.get_text("blocks") if b[6] == 0]
+        drawing_rects = [
+            d["rect"] for d in pdf_page.get_drawings()
+            if d.get("rect") and d["rect"].width > 1 and d["rect"].height > 1
+        ]
+        raster_rects = [
+            fitz.Rect(info["bbox"]) for info in pdf_page.get_image_info()
+            if info.get("bbox")
+        ]
 
-            counters[item_type] += 1
-            artifact_dir = image_dir if item_type == "image" else table_dir
-            artifact_dir.mkdir(parents=True, exist_ok=True)
-            filename = f"{page_stem}_{item_type}_{counters[item_type]:03d}.png"
-            artifact_path = artifact_dir / filename
-            source_image.crop((left, top, right, bottom)).save(artifact_path, format="PNG")
-            # Keep URLs stable and relative to the --output directory.
-            item["url"] = artifact_path.relative_to(output_dir).as_posix()
-            logger.info("Saved %s crop to %s", item_type, artifact_path)
+        with Image.open(page_image) as source_image:
+            source_image = source_image.convert("RGB")
+            img_w, img_h = source_image.size
+            counters = {"image": 0, "table": 0}
+
+            for idx, item in enumerate(body):
+                if not isinstance(item, dict):
+                    continue
+                item_type = item.get("type")
+                if item_type not in counters:
+                    continue
+                pdf_rect = item_rects[idx]
+                if pdf_rect is None:
+                    logger.warning("Skipping %s with invalid bbox on %s", item_type, page_stem)
+                    continue
+
+                # Rettangoli degli altri elementi della pagina da non invadere
+                other_rects = [
+                    r for j, r in enumerate(item_rects)
+                    if j != idx and r is not None
+                ]
+
+                # Se è un'immagine raster incorporata nel PDF, usa direttamente il suo bbox esatto
+                if item_type == "image" and raster_rects:
+                    overlapping_rasters = [
+                        r for r in raster_rects
+                        if (r & pdf_rect).get_area() > 0.3 * min(r.get_area(), pdf_rect.get_area())
+                    ]
+                    if overlapping_rasters:
+                        snapped = fitz.Rect(overlapping_rasters[0])
+                        for r in overlapping_rasters[1:]:
+                            snapped |= r
+                        pdf_rect = snapped
+                else:
+                    # Per tabelle e diagrammi vettoriali: espande simmetricamente ma si ferma prima degli altri blocchi
+                    search_rect = fitz.Rect(
+                        max(0, pdf_rect.x0 - 12),
+                        max(0, pdf_rect.y0 - 12),
+                        min(pdf_w, pdf_rect.x1 + 12),
+                        min(pdf_h, pdf_rect.y1 + 12),
+                    )
+                    for other in other_rects:
+                        # Se un altro blocco è strettamente sopra o sotto, limita search_rect per non toccarlo
+                        if other.y1 <= pdf_rect.y0 + 2 and other.x0 < pdf_rect.x1 and other.x1 > pdf_rect.x0:
+                            search_rect.y0 = max(search_rect.y0, other.y1 + 2)
+                        if other.y0 >= pdf_rect.y1 - 2 and other.x0 < pdf_rect.x1 and other.x1 > pdf_rect.x0:
+                            search_rect.y1 = min(search_rect.y1, other.y0 - 2)
+
+                    candidates = drawing_rects + [
+                        tr for tr in text_rects
+                        if not any((tr & other).get_area() > 0.5 * tr.get_area() for other in other_rects)
+                    ]
+                    matched = [r for r in candidates if r.intersects(search_rect)]
+                    if matched:
+                        snapped = fitz.Rect(matched[0])
+                        for r in matched[1:]:
+                            snapped |= r
+                        pdf_rect = fitz.Rect(
+                            min(pdf_rect.x0, snapped.x0),
+                            max(search_rect.y0, snapped.y0),
+                            max(pdf_rect.x1, snapped.x1),
+                            min(search_rect.y1, snapped.y1),
+                        )
+
+                pad = 4.0
+                px_left = max(0, int(round((pdf_rect.x0 - pad) * img_w / pdf_w)))
+                px_top = max(0, int(round((pdf_rect.y0 - pad) * img_h / pdf_h)))
+                px_right = min(img_w, int(round((pdf_rect.x1 + pad) * img_w / pdf_w)))
+                px_bottom = min(img_h, int(round((pdf_rect.y1 + pad) * img_h / pdf_h)))
+
+                if px_right <= px_left or px_bottom <= px_top:
+                    logger.warning("Skipping %s with bbox outside page on %s", item_type, page_stem)
+                    continue
+
+                counters[item_type] += 1
+                artifact_dir = image_dir if item_type == "image" else table_dir
+                artifact_dir.mkdir(parents=True, exist_ok=True)
+                filename = f"{page_stem}_{item_type}_{counters[item_type]:03d}.png"
+                artifact_path = artifact_dir / filename
+                source_image.crop((px_left, px_top, px_right, px_bottom)).save(artifact_path, format="PNG")
+                item["url"] = artifact_path.relative_to(page_dir).as_posix()
+                logger.info("Saved %s crop to %s", item_type, artifact_path)
 
 
-'''
-Docling conversion (disabled)
-'''
-# def create_docling_converter(...):
-#     ...
-#
-# def pdf_to_docling_document(...):
-#     ...
 
 
 '''
@@ -345,10 +418,13 @@ Create:
 - one image object for every visible figure
 - one table object for every visible table
 
+
 For section_header objects:
 - fill title
 - fill bbox
 - fill footnotes
+- Do NOT classify entries inside listing sections such as "Table of Contents", "List of Tables", "List of Figures", or "Glossary" (e.g., lines with leader dots "......" followed by page numbers, or term-definition pairs) as section_header; classify only the main heading of those sections (e.g., "List of Figures") as section_header, and treat their entries as text or table objects.
+
 
 For text objects:
 - fill text.text
@@ -383,7 +459,8 @@ Do not omit repetitive text.
 A text object represents a semantic text block. Create a new text object when a section header, image, or table is encountered, there is a major layout change, or the text clearly belongs to a different semantic block.
 The text contained in a text object must correspond only to the area covered by its bbox.
 
-A bbox must be [left, top, right, bottom]. Coordinates refer to the entire page image.
+A bbox must be [left, top, right, bottom] using normalized coordinates from 0 to 1000 relative to the entire page image (where 0 is top/left and 1000 is bottom/right).
+Ensure the bbox completely encloses all columns, borders, and rows of tables and figures without clipping any text on the right or bottom edges.
 For figures and tables, bbox must cover only the figure/table itself and must not include the caption area.
 printed_page is the human-visible page number printed on the page. Return the full string for the page numbering printed on the page.
 Ignore page headers and footers except for printed_page.
@@ -425,17 +502,22 @@ def call_qwen_llm(image_path: Path, model_name: str) -> str:
             {
                 "role": "user",
                 "content": [
-                    {"type": "text", "text": "Analyze this PDF page image."},
+                    {"type": "text", "text": "Analyze this PDF page image. /no_think"},
                     {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_data}"}},
                 ],
             },
         ],
         temperature=0.1,
-        max_tokens=8192,
+        max_tokens=16384,
+        extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         stream=False,
     )
     first_choice, *_ = response.choices
-    return re.sub(r"<think>.*?</think>", "", first_choice.message.content or "", flags=re.DOTALL).strip()
+    raw_content = first_choice.message.content or ""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_content, flags=re.DOTALL).strip()
+    # Rimuove eventuali blocchi markdown ```json ... ```
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+    return cleaned
 
 
 async def call_llm(image_path: Path, model_name: str, copilot_session=None) -> str:
@@ -454,10 +536,14 @@ async def call_llm(image_path: Path, model_name: str, copilot_session=None) -> s
 '''
 TOC
 '''
-def update_pages_and_write_toc(page_pdfs: list[tuple[int, Path]]) -> list[str]:
+def update_pages_and_write_toc(
+    page_pdfs: list[tuple[int, Path]],
+    output_dir: Path,
+    pdf_stem: str,
+) -> list[str]:
     """
     Assign physical_page (1-based) and incremental section IDs ([SEC_XXXX]) across page JSONs,
-    and write a per-page <pdf_stem>.toc file in each page directory.
+    and write a single <pdf_stem>.toc file in output_dir.
     """
     section_counter = 0
     all_toc_lines: list[str] = []
@@ -473,7 +559,6 @@ def update_pages_and_write_toc(page_pdfs: list[tuple[int, Path]]) -> list[str]:
 
         page_data["physical_page"] = physical_page
         body = page_data.get("body")
-        page_toc_lines: list[str] = []
 
         if isinstance(body, list):
             for item in body:
@@ -486,26 +571,29 @@ def update_pages_and_write_toc(page_pdfs: list[tuple[int, Path]]) -> list[str]:
                 title = item.get("title", "")
                 if not isinstance(title, str):
                     title = str(title)
-                # Evita a capo o tabulazioni accidentali che romperebbero il TSV
+
                 clean_title = " ".join(title.splitlines()).replace("\t", " ").strip()
 
-                toc_line = f"{section_id}\t({physical_page:04d})\t{clean_title}"
-                page_toc_lines.append(toc_line)
+                raw_level = item.get("level", 1)
+                level = raw_level if isinstance(raw_level, int) and not isinstance(raw_level, bool) else 1
+                indent = "\t" * max(0, level - 1)
+
+                toc_line = f"{section_id}\t({physical_page:04d})\t{indent}{clean_title}"
+                all_toc_lines.append(toc_line)
+
 
         llm_json_path.write_text(
             json.dumps(page_data, indent=2, ensure_ascii=False),
             encoding="utf-8",
         )
 
-        toc_path = page_pdf.with_suffix(".toc")
-        toc_content = "\n".join(page_toc_lines) + ("\n" if page_toc_lines else "")
-        toc_path.write_text(toc_content, encoding="utf-8")
-        logger.info("Saved TOC (%d entries) to %s", len(page_toc_lines), toc_path)
-
-        all_toc_lines.extend(page_toc_lines)
+    toc_path = output_dir / f"{pdf_stem}.toc"
+    toc_content = "\n".join(all_toc_lines) + ("\n" if all_toc_lines else "")
+    toc_path.write_text(toc_content, encoding="utf-8")
+    logger.info("Saved global TOC (%d entries) to %s", len(all_toc_lines), toc_path)
 
     return all_toc_lines
-    
+
 
 
 '''
@@ -557,18 +645,20 @@ def main() -> int:
                 try:
                     parsed_response = json.loads(llm_response)
                 except json.JSONDecodeError as exc:
+                    logger.error("Raw LLM response for page %d:\n%s", physical_page, llm_response)
                     raise ValueError(f"LLM returned invalid JSON for physical page {physical_page}: {exc}") from exc
 
-                save_bbox_artifacts(parsed_response, image_path, output_dir, page_pdf.stem)
+                save_bbox_artifacts(parsed_response, image_path, page_pdf, page_pdf.stem)
+
                 llm_json_path.write_text(
                     json.dumps(parsed_response, indent=2, ensure_ascii=False),
                     encoding="utf-8",
                 )
-                logger.info("Saved LLM page structure to %s", llm_json_path)
+                logger.info("Saved page JSON to %s", llm_json_path)
 
         if LLM_PROVIDER == "qwen":
             asyncio.run(process_pages())
-            toc_lines = update_pages_and_write_toc(page_pdfs)
+            toc_lines = update_pages_and_write_toc(page_pdfs, output_dir, pdf_path.stem)
             logger.info("Generated %d total TOC entries", len(toc_lines))
         else:
             from copilot import CopilotClient
@@ -579,7 +669,7 @@ def main() -> int:
                         await process_pages(session)
 
             asyncio.run(process_with_copilot())
-            toc_lines = update_pages_and_write_toc(page_pdfs)
+            toc_lines = update_pages_and_write_toc(page_pdfs, output_dir, pdf_path.stem)
             logger.info("Generated %d total TOC entries", len(toc_lines))
 
     except (FileNotFoundError, ValueError) as exc:

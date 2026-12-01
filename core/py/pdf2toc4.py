@@ -451,6 +451,62 @@ async def call_llm(image_path: Path, model_name: str, copilot_session=None) -> s
         raise RuntimeError("GitHub Copilot returned no content.")
     return re.sub(r"<think>.*?</think>", "", response.data.content, flags=re.DOTALL).strip()
 
+'''
+TOC
+'''
+def update_pages_and_write_toc(page_pdfs: list[tuple[int, Path]]) -> list[str]:
+    """
+    Assign physical_page (1-based) and incremental section IDs ([SEC_XXXX]) across page JSONs,
+    and write a per-page <pdf_stem>.toc file in each page directory.
+    """
+    section_counter = 0
+    all_toc_lines: list[str] = []
+
+    for physical_page, page_pdf in page_pdfs:
+        llm_json_path = page_pdf.with_name(f"{page_pdf.stem}_llm.json")
+        if not llm_json_path.exists():
+            continue
+
+        page_data = json.loads(llm_json_path.read_text(encoding="utf-8"))
+        if not isinstance(page_data, dict):
+            continue
+
+        page_data["physical_page"] = physical_page
+        body = page_data.get("body")
+        page_toc_lines: list[str] = []
+
+        if isinstance(body, list):
+            for item in body:
+                if not isinstance(item, dict) or item.get("type") != "section_header":
+                    continue
+                section_counter += 1
+                section_id = f"[SEC_{section_counter:04d}]"
+                item["id"] = section_id
+
+                title = item.get("title", "")
+                if not isinstance(title, str):
+                    title = str(title)
+                # Evita a capo o tabulazioni accidentali che romperebbero il TSV
+                clean_title = " ".join(title.splitlines()).replace("\t", " ").strip()
+
+                toc_line = f"{section_id}\t({physical_page:04d})\t{clean_title}"
+                page_toc_lines.append(toc_line)
+
+        llm_json_path.write_text(
+            json.dumps(page_data, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        toc_path = page_pdf.with_suffix(".toc")
+        toc_content = "\n".join(page_toc_lines) + ("\n" if page_toc_lines else "")
+        toc_path.write_text(toc_content, encoding="utf-8")
+        logger.info("Saved TOC (%d entries) to %s", len(page_toc_lines), toc_path)
+
+        all_toc_lines.extend(page_toc_lines)
+
+    return all_toc_lines
+    
+
 
 '''
 Main

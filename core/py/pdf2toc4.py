@@ -236,84 +236,84 @@ QWEN_MODEL_NAME = "qwen/qwen3.5-9b"
 COPILOT_MODEL_NAME = "auto"
 INKLING_MODEL_NAME = "inkling-2-mini"
 
-# Expected JSON structure returned by the LLM:
-# {
-#     "type": "page",
-#     "physical_page": 0,
-#     "printed_page": "",
-#     "body": [
-#         {
-#             "type": "section_header",
-#             "title": "",
-#             "level": 0,
-#             "bbox": [0, 0, 0, 0],
-#             "footnotes": [
-#                 {
-#                     "type": "footnote",
-#                     "text": ""
-#                 }
-#             ]
-#         },
-#         {
-#             "type": "text",
-#             "text": "",
-#             "bbox": [0, 0, 0, 0],
-#             "footnotes": [
-#                 {
-#                     "type": "footnote",
-#                     "text": ""
-#                 }
-#             ]
-#         },
-#         {
-#             "type": "image",
-#             "url": "",
-#             "bbox": [0, 0, 0, 0],
-#             "caption": {
-#                 "type": "caption",
-#                 "text": "",
-#                 "footnotes": [
-#                     {
-#                         "type": "footnote",
-#                         "text": ""
-#                     }
-#                 ]
-#             },
-#             "footnotes": [
-#                 {
-#                     "type": "footnote",
-#                     "text": ""
-#                 }
-#             ]
-#         },
-#         {
-#             "type": "table",
-#             "url": "",
-#             "bbox": [0, 0, 0, 0],
-#             "caption": {
-#                 "type": "caption",
-#                 "text": "",
-#                 "footnotes": [
-#                     {
-#                         "type": "footnote",
-#                         "text": ""
-#                     }
-#                 ]
-#             },
-#             "footnotes": [
-#                 {
-#                     "type": "footnote",
-#                     "text": ""
-#                 }
-#             ]
-#         }
-#     ]
-# }
-
 PROMPT = """
 Analyze the provided PDF page image and return ONLY a valid JSON object matching exactly the provided schema.
 
 The goal is to reconstruct the semantic page structure.
+
+Expected JSON schema:
+{
+    "type": "page",
+    "physical_page": 0,
+    "printed_page": "",
+    "body": [
+        {
+            "type": "section_header",
+            "title": "",
+            "level": 0,
+            "bbox": [0, 0, 0, 0],
+            "footnotes": [
+                {
+                    "type": "footnote",
+                    "text": ""
+                }
+            ]
+        },
+        {
+            "type": "text",
+            "text": "",
+            "bbox": [0, 0, 0, 0],
+            "footnotes": [
+                {
+                    "type": "footnote",
+                    "text": ""
+                }
+            ]
+        },
+        {
+            "type": "image",
+            "url": "",
+            "bbox": [0, 0, 0, 0],
+            "caption": {
+                "type": "caption",
+                "text": "",
+                "footnotes": [
+                    {
+                        "type": "footnote",
+                        "text": ""
+                    }
+                ]
+            },
+            "footnotes": [
+                {
+                    "type": "footnote",
+                    "text": ""
+                }
+            ]
+        },
+        {
+            "type": "table",
+            "url": "",
+            "bbox": [0, 0, 0, 0],
+            "caption": {
+                "type": "caption",
+                "text": "",
+                "footnotes": [
+                    {
+                        "type": "footnote",
+                        "text": ""
+                    }
+                ]
+            },
+            "footnotes": [
+                {
+                    "type": "footnote",
+                    "text": ""
+                }
+            ]
+        }
+    ]
+}
 
 Populate:
 - printed_page

@@ -11,7 +11,8 @@ import math
 import logging
 logger = logging.getLogger(__name__)
 
-
+from google import genai
+from google.genai import types
 
 '''
 Section headers
@@ -309,6 +310,11 @@ QWEN_MODEL_NAME = "qwen/qwen3.5-9b"
 COPILOT_MODEL_NAME = "auto"
 INKLING_MODEL_NAME = "inkling-2-mini"
 
+LLM_PROVIDER = "gemini"
+GEMINI_API_KEY = "AQ.Ab8RN6Ih8-1hKmtT_lU7UVGIGWFBfj8W00aoxrZXnbCwiDM3cQ"
+GEMINI_MODEL_NAME = "gemini-3.5-flash-lite"
+
+
 PROMPT = """
 Analyze the provided PDF page image and return ONLY a valid JSON object matching exactly the provided schema.
 
@@ -470,10 +476,11 @@ Return valid JSON only.
 
 
 def init_llm_client() -> str:
+    global client
     if LLM_PROVIDER == "qwen":
         import httpx
         from openai import OpenAI
-        global client
+
         client = OpenAI(
             base_url=QWEN_BASE_URL,
             api_key="lm-studio",
@@ -485,10 +492,45 @@ def init_llm_client() -> str:
         return COPILOT_MODEL_NAME
     if LLM_PROVIDER == "inkling":
         return INKLING_MODEL_NAME
+    if LLM_PROVIDER == "gemini":
+        client = genai.Client(
+            api_key=GEMINI_API_KEY
+        )
+        return GEMINI_MODEL_NAME
+
     raise ValueError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
 
 
 client = None
+
+def call_gemini_llm(
+    image_path: Path,
+    model_name: str,
+) -> str:
+
+    if client is None:
+        raise RuntimeError(
+            "The Gemini client is not configured."
+        )
+
+    image_bytes = image_path.read_bytes()
+
+    response = client.models.generate_content(
+        model=model_name,
+        contents=[
+            PROMPT,
+            types.Part.from_bytes(
+                data=image_bytes,
+                mime_type="image/png",
+            ),
+        ],
+        config=types.GenerateContentConfig(
+            temperature=0.0,
+            response_mime_type="application/json",
+        ),
+    )
+
+    return response.text.strip()
 
 
 def call_qwen_llm(image_path: Path, model_name: str) -> str:
@@ -523,6 +565,12 @@ def call_qwen_llm(image_path: Path, model_name: str) -> str:
 async def call_llm(image_path: Path, model_name: str, copilot_session=None) -> str:
     if LLM_PROVIDER == "qwen":
         return await asyncio.to_thread(call_qwen_llm, image_path, model_name)
+    if LLM_PROVIDER == "gemini":
+        return await asyncio.to_thread(
+            call_gemini_llm,
+            image_path,
+            model_name,
+        )
     if copilot_session is None:
         raise RuntimeError("The GitHub Copilot session has not been initialized.")
     response = await copilot_session.send_and_wait(
@@ -657,6 +705,10 @@ def main() -> int:
                 logger.info("Saved page JSON to %s", llm_json_path)
 
         if LLM_PROVIDER == "qwen":
+            asyncio.run(process_pages())
+            toc_lines = update_pages_and_write_toc(page_pdfs, output_dir, pdf_path.stem)
+            logger.info("Generated %d total TOC entries", len(toc_lines))
+        elif LLM_PROVIDER == "gemini":
             asyncio.run(process_pages())
             toc_lines = update_pages_and_write_toc(page_pdfs, output_dir, pdf_path.stem)
             logger.info("Generated %d total TOC entries", len(toc_lines))

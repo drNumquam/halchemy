@@ -1,4 +1,5 @@
 import re
+import time
 import json
 from pathlib import Path
 import argparse
@@ -80,25 +81,44 @@ def render_page_image(pdf_path: Path) -> Path:
     return image_path
 
 
-def _valid_bbox(bbox: Any) -> tuple[int, int, int, int] | None:
-    """Validate an LLM bbox expressed as [left, top, right, bottom]."""
+def _valid_bbox(
+    bbox: Any,
+) -> tuple[int, int, int, int] | None:
+
     if not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
         return None
-    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in bbox):
+
+    if any(
+        isinstance(v, bool)
+        or not isinstance(v, (int, float))
+        for v in bbox
+    ):
         return None
+
     if not all(math.isfinite(v) for v in bbox):
         return None
-    left, top, right, bottom = (int(round(v)) for v in bbox)
+
+    a, b, c, d = (int(round(v)) for v in bbox)
+
+    if LLM_PROVIDER == "gemini":
+        top, left, bottom, right = a, b, c, d
+    else:
+        left, top, right, bottom = a, b, c, d
+
     if right <= left or bottom <= top:
         return None
+
     return left, top, right, bottom
 
 
-def _bbox_to_pdf_rect(bbox: tuple[int, int, int, int], pdf_w: float, pdf_h: float) -> fitz.Rect:
-    """Convert an LLM bbox (either PDF points or 0-1000 normalized) to a fitz.Rect."""
+def _bbox_to_pdf_rect(
+    bbox: tuple[int, int, int, int],
+    pdf_w: float,
+    pdf_h: float,
+) -> fitz.Rect:
+
     left, top, right, bottom = bbox
-    if right <= pdf_w + 15 and bottom <= pdf_h + 15:
-        return fitz.Rect(left, top, right, bottom)
+
     return fitz.Rect(
         left * pdf_w / 1000.0,
         top * pdf_h / 1000.0,
@@ -312,7 +332,7 @@ INKLING_MODEL_NAME = "inkling-2-mini"
 
 LLM_PROVIDER = "gemini"
 GEMINI_API_KEY = "AQ.Ab8RN6Ih8-1hKmtT_lU7UVGIGWFBfj8W00aoxrZXnbCwiDM3cQ"
-GEMINI_MODEL_NAME = "gemini-3.5-flash-lite"
+GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" # "gemini-3.5-flash-lite"
 
 
 PROMPT = """
@@ -431,6 +451,17 @@ For section_header objects:
 - fill footnotes
 - Do NOT classify entries inside listing sections such as "Table of Contents", "List of Tables", "List of Figures", or "Glossary" (e.g., lines with leader dots "......" followed by page numbers, or term-definition pairs) as section_header; classify only the main heading of those sections (e.g., "List of Figures") as section_header, and treat their entries as text or table objects.
 
+Special cases:
+
+Table of Contents pages
+- NEVER create section_header objects for TOC entries.
+- The only allowed section_header is "Table of Contents" itself.
+- All listed entries must be classified as text.
+- Do not infer hierarchy from TOC entries.
+
+Running headers and footers
+- Do not create section_header objects from repeated page headers.
+- If the same title appears on consecutive pages at the top margin, treat it as a running header unless a new section actually starts on that page.
 
 For text objects:
 - fill text.text
@@ -530,6 +561,42 @@ def call_gemini_llm(
         ),
     )
 
+    # Check for RECITATION:
+    # Retry with a stricter JSON-only prompt when Gemini blocks the response with RECITATION to avoid document reproduction and obtain structured output.
+    if (
+        response.candidates
+        and response.candidates[0].finish_reason
+        and "RECITATION"
+            in str(response.candidates[0].finish_reason)
+    ):
+
+        logger.warning(
+            "Gemini RECITATION detected. Retrying with stricter prompt."
+        )
+
+        response = client.models.generate_content(
+            model=model_name,
+            contents=[
+                PROMPT
+                + "\n\nReturn JSON only. No markdown. No prose.",
+                types.Part.from_bytes(
+                    data=image_bytes,
+                    mime_type="image/png",
+                ),
+            ],
+            config=types.GenerateContentConfig(
+                temperature=0,
+                response_mime_type="application/json",
+            ),
+        )
+
+    if response.text is None:
+        logger.error("Gemini response: %s", response)
+        raise RuntimeError("Gemini returned empty text")
+
+    # Sleep 5 seconds between requests to stay below the Gemini Flash Lite free-tier limit of 15 requests per minute and avoid HTTP 429 rate-limit errors.
+    logger.info("Waiting 5 secs before to address next request to LLM...")
+    time.sleep(5)
     return response.text.strip()
 
 
@@ -692,6 +759,15 @@ def main() -> int:
                 llm_json_path = page_pdf.with_name(f"{page_pdf.stem}_llm.json")
                 try:
                     parsed_response = json.loads(llm_response)
+
+                    for item in parsed_response.get("body", []):
+                        if item.get("type") in ("image", "table"):
+                            logger.info(
+                                "RAW %s bbox: %s",
+                                item["type"],
+                                item.get("bbox"),
+                            )
+                            
                 except json.JSONDecodeError as exc:
                     logger.error("Raw LLM response for page %d:\n%s", physical_page, llm_response)
                     raise ValueError(f"LLM returned invalid JSON for physical page {physical_page}: {exc}") from exc

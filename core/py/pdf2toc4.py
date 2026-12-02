@@ -133,7 +133,7 @@ def save_bbox_artifacts(
     page_pdf: Path,
     page_stem: str,
 ) -> None:
-    """Crop LLM-detected images/tables using general PDF geometry and neighbor boundaries."""
+    """Crop LLM-detected images/tables using normalized bboxes, fixed padding, and neighbor bounds."""
     if not isinstance(page_structure, dict):
         return
     body = page_structure.get("body")
@@ -150,7 +150,6 @@ def save_bbox_artifacts(
         pdf_page = pdf_doc[0]
         pdf_w, pdf_h = pdf_page.rect.width, pdf_page.rect.height
 
-        # 1. Pre-calcola i rettangoli PDF di tutti gli elementi del body per usarli come barriere reciproche
         item_rects: list[fitz.Rect | None] = []
         for item in body:
             if isinstance(item, dict):
@@ -159,21 +158,11 @@ def save_bbox_artifacts(
             else:
                 item_rects.append(None)
 
-        # 2. Raccoglie la geometria reale della pagina PDF (testo, vettori, immagini raster)
-        text_rects = [fitz.Rect(b[:4]) for b in pdf_page.get_text("blocks") if b[6] == 0]
-        drawing_rects = [
-            d["rect"] for d in pdf_page.get_drawings()
-            if d.get("rect") and d["rect"].width > 1 and d["rect"].height > 1
-        ]
-        raster_rects = [
-            fitz.Rect(info["bbox"]) for info in pdf_page.get_image_info()
-            if info.get("bbox")
-        ]
-
         with Image.open(page_image) as source_image:
             source_image = source_image.convert("RGB")
             img_w, img_h = source_image.size
             counters = {"image": 0, "table": 0}
+            pad = 4.0
 
             for idx, item in enumerate(body):
                 if not isinstance(item, dict):
@@ -186,59 +175,28 @@ def save_bbox_artifacts(
                     logger.warning("Skipping %s with invalid bbox on %s", item_type, page_stem)
                     continue
 
-                # Rettangoli degli altri elementi della pagina da non invadere
                 other_rects = [
                     r for j, r in enumerate(item_rects)
                     if j != idx and r is not None
                 ]
 
-                # Se è un'immagine raster incorporata nel PDF, usa direttamente il suo bbox esatto
-                if item_type == "image" and raster_rects:
-                    overlapping_rasters = [
-                        r for r in raster_rects
-                        if (r & pdf_rect).get_area() > 0.3 * min(r.get_area(), pdf_rect.get_area())
-                    ]
-                    if overlapping_rasters:
-                        snapped = fitz.Rect(overlapping_rasters[0])
-                        for r in overlapping_rasters[1:]:
-                            snapped |= r
-                        pdf_rect = snapped
-                else:
-                    # Per tabelle e diagrammi vettoriali: espande simmetricamente ma si ferma prima degli altri blocchi
-                    search_rect = fitz.Rect(
-                        max(0, pdf_rect.x0 - 12),
-                        max(0, pdf_rect.y0 - 12),
-                        min(pdf_w, pdf_rect.x1 + 12),
-                        min(pdf_h, pdf_rect.y1 + 12),
-                    )
-                    for other in other_rects:
-                        # Se un altro blocco è strettamente sopra o sotto, limita search_rect per non toccarlo
-                        if other.y1 <= pdf_rect.y0 + 2 and other.x0 < pdf_rect.x1 and other.x1 > pdf_rect.x0:
-                            search_rect.y0 = max(search_rect.y0, other.y1 + 2)
-                        if other.y0 >= pdf_rect.y1 - 2 and other.x0 < pdf_rect.x1 and other.x1 > pdf_rect.x0:
-                            search_rect.y1 = min(search_rect.y1, other.y0 - 2)
+                crop_rect = fitz.Rect(
+                    max(0.0, pdf_rect.x0 - pad),
+                    max(0.0, pdf_rect.y0 - pad),
+                    min(pdf_w, pdf_rect.x1 + pad),
+                    min(pdf_h, pdf_rect.y1 + pad),
+                )
 
-                    candidates = drawing_rects + [
-                        tr for tr in text_rects
-                        if not any((tr & other).get_area() > 0.5 * tr.get_area() for other in other_rects)
-                    ]
-                    matched = [r for r in candidates if r.intersects(search_rect)]
-                    if matched:
-                        snapped = fitz.Rect(matched[0])
-                        for r in matched[1:]:
-                            snapped |= r
-                        pdf_rect = fitz.Rect(
-                            min(pdf_rect.x0, snapped.x0),
-                            max(search_rect.y0, snapped.y0),
-                            max(pdf_rect.x1, snapped.x1),
-                            min(search_rect.y1, snapped.y1),
-                        )
+                for other in other_rects:
+                    if other.y1 <= pdf_rect.y0 + 2 and other.x0 < pdf_rect.x1 and other.x1 > pdf_rect.x0:
+                        crop_rect.y0 = max(crop_rect.y0, other.y1 + 2)
+                    if other.y0 >= pdf_rect.y1 - 2 and other.x0 < pdf_rect.x1 and other.x1 > pdf_rect.x0:
+                        crop_rect.y1 = min(crop_rect.y1, other.y0 - 2)
 
-                pad = 4.0
-                px_left = max(0, int(round((pdf_rect.x0 - pad) * img_w / pdf_w)))
-                px_top = max(0, int(round((pdf_rect.y0 - pad) * img_h / pdf_h)))
-                px_right = min(img_w, int(round((pdf_rect.x1 + pad) * img_w / pdf_w)))
-                px_bottom = min(img_h, int(round((pdf_rect.y1 + pad) * img_h / pdf_h)))
+                px_left = max(0, int(round(crop_rect.x0 * img_w / pdf_w)))
+                px_top = max(0, int(round(crop_rect.y0 * img_h / pdf_h)))
+                px_right = min(img_w, int(round(crop_rect.x1 * img_w / pdf_w)))
+                px_bottom = min(img_h, int(round(crop_rect.y1 * img_h / pdf_h)))
 
                 if px_right <= px_left or px_bottom <= px_top:
                     logger.warning("Skipping %s with bbox outside page on %s", item_type, page_stem)
@@ -330,9 +288,9 @@ QWEN_MODEL_NAME = "qwen/qwen3.5-9b"
 COPILOT_MODEL_NAME = "auto"
 INKLING_MODEL_NAME = "inkling-2-mini"
 
-LLM_PROVIDER = "gemini"
-GEMINI_API_KEY = "AQ.Ab8RN6Ih8-1hKmtT_lU7UVGIGWFBfj8W00aoxrZXnbCwiDM3cQ"
-GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" # "gemini-3.5-flash-lite"
+#LLM_PROVIDER = "gemini"
+#GEMINI_API_KEY = "AQ.Ab8RN6Ih8-1hKmtT_lU7UVGIGWFBfj8W00aoxrZXnbCwiDM3cQ"
+#GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" # "gemini-3.5-flash-lite"
 
 
 PROMPT = """

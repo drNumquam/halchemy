@@ -1,10 +1,12 @@
 import re
+import shutil
 import time
 import json
 from pathlib import Path
 import argparse
 from typing import Any
 import sys
+import pymupdf
 import pymupdf as fitz
 import asyncio
 import base64
@@ -16,6 +18,50 @@ from google import genai
 from google.genai import types
 import httpx
 from openai import OpenAI
+
+
+def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for rendering PDF pages to PNG and exporting JSON artifacts.
+
+    Defines required input/output paths and an optional 1-based inclusive page
+    range before delegating argument parsing and help/error handling to
+    ``argparse.ArgumentParser``.
+
+    Returns:
+        An ``argparse.Namespace`` containing the parsed CLI options:
+            - ``pdf`` (str): Path to the input PDF file.
+            - ``output`` (str): Destination directory for rendered PNGs, JSON,
+              and exported artifacts.
+            - ``range`` (list[int] | None): Optional 1-based inclusive page
+              bounds (``[start]`` or ``[start, end]``), or ``None`` to process
+              all pages.
+
+    Raises:
+        SystemExit: Raised by ``argparse`` when ``--help`` / ``-h`` is passed,
+            required flags are missing, or argument types/values are invalid.
+    """
+    parser = argparse.ArgumentParser(
+        description="Render PDF pages to PNG and export their artifacts as JSON."
+    )
+    parser.add_argument("--pdf", required=True, help="Full path of the input PDF file.")
+    parser.add_argument(
+        "--output",
+        required=True,
+        help="Destination folder where the resulting JSON, PNG, and artifacts will be saved.",
+    )
+    parser.add_argument(
+        "--range",
+        nargs="+",
+        type=int,
+        metavar="PAGE",
+        default=None,
+        help=(
+            "Physical page range (1-based, inclusive): use --range START END, "
+            "or --range START to process from START through the final page."
+        ),
+    )
+    return parser.parse_args()
+
 
 '''
 Section headers
@@ -37,48 +83,11 @@ def is_valid_section_name(text: Any) -> bool:
     return SECTION_NAME_PATTERN.match(strip_whitespaces_at_beginning(text)) is not None
 
 
-'''
-PyMuPDF
-'''
-#def get_pdf_page_count(pdf_path: Path) -> int:
-#    try:
-#        with fitz.open(pdf_path) as pdf_doc:
-#            page_count = pdf_doc.page_count
-#            if page_count <= 0:
-#                raise ValueError("The PDF does not contain any valid pages.")
-#            return page_count
-#    except Exception as exc:
-#        raise ValueError(f"Unable to read the PDF '{pdf_path}': {exc}") from exc
-#
-#
-#def split_pdf_pages(
-#    pdf_path: Path,
-#    output_dir: Path,
-#    page_range: tuple[int, int],
-#) -> list[tuple[int, Path]]:
-#    """Split the selected physical pages into one-page PDFs."""
-#    output_dir.mkdir(parents=True, exist_ok=True)
-#    generated_files: list[tuple[int, Path]] = []
-#    start_page, end_page = page_range
-#    with fitz.open(pdf_path) as src_doc:
-#        for physical_page in range(start_page, end_page + 1):
-#            page_num = physical_page - 1
-#            page_name = f"{pdf_path.stem}_page_{physical_page:04d}"
-#            page_dir = output_dir / page_name
-#            page_dir.mkdir(parents=True, exist_ok=True)
-#            output_file = page_dir / f"{page_name}.pdf"
-#            with fitz.open() as dst_doc:
-#                dst_doc.insert_pdf(src_doc, from_page=page_num, to_page=page_num)
-#                dst_doc.save(output_file)
-#            generated_files.append((physical_page, output_file))
-#    return generated_files
-#
-#from pathlib import Path
-#import pymupdf
+
 
 
 def open_pdf_document(pdf_path: Path) -> tuple[pymupdf.Document, int]:
-  """Open a PDF file with PyMuPDF and return the document handle and page count.
+    """Open a PDF file with PyMuPDF and return the document handle and page count.
 
     Note:
         The caller owns the returned ``pymupdf.Document`` instance and is
@@ -106,8 +115,7 @@ def open_pdf_document(pdf_path: Path) -> tuple[pymupdf.Document, int]:
 
 def extract_page_png_bytes(
     doc: pymupdf.Document, 
-    page_number_1based: int, 
-    dpi: int = 150
+    page_number_1based: int
     ) -> bytes:
     """Render a single physical PDF page to in-memory PNG bytes.
 
@@ -119,8 +127,6 @@ def extract_page_png_bytes(
         doc: Open PyMuPDF document instance containing the target page.
         page_number_1based: Target physical page number using 1-based indexing
             (must be within ``1`` and ``len(doc)`` inclusive).
-        dpi: Rasterization resolution in dots per inch. Higher values increase
-            visual detail and memory/payload size.
 
     Returns:
         Raw PNG-encoded ``bytes`` representing the rendered page.
@@ -132,7 +138,7 @@ def extract_page_png_bytes(
     """
     # Convert 1-based caller index to PyMuPDF's 0-based page sequence.    
     page = doc[page_number_1based - 1]
-    return page.get_pixmap(dpi=dpi).tobytes("png")
+    return page.get_pixmap(dpi=RENDER_DPI).tobytes("png")
 
 
 def save_png_bytes(
@@ -167,12 +173,64 @@ def save_png_bytes(
     return out_path
 
 
+def save_pdf_page(
+    pdf_doc: fitz.Document,
+    page_number_1based: int,
+    output_dir: Path,
+    pdf_stem: str,
+) -> Path:
+    """Extract and save a single physical PDF page into its dedicated output folder.
+
+    Creates a per-page subdirectory under ``<output_dir>/Pages/`` named
+    ``<pdf_stem>_page_<NNNN>`` and writes a standalone single-page PDF file
+    inside it.
+
+    Args:
+        pdf_doc: Open PyMuPDF document handle containing the target page.
+        page_number_1based: 1-based physical page number to extract (must lie
+            within ``1`` and ``len(pdf_doc)`` inclusive).
+        output_dir: Root output directory for generated artifacts.
+        pdf_stem: Base filename stem (without extension) of the source PDF.
+
+    Returns:
+        The resolved ``Path`` to the saved single-page PDF file.
+
+    Raises:
+        IndexError: If ``page_number_1based`` is outside ``1..len(pdf_doc)``.
+        RuntimeError: If PyMuPDF fails while inserting or saving the page.
+        OSError: If creating the output directory or writing the PDF file fails.
+    """
+# PyMuPDF uses 0-based page indices internally.
+    zero_based_index = page_number_1based - 1
+    page_folder_name = f"{pdf_stem}_page_{page_number_1based:04d}"
+    page_path = (output_dir / "Pages" / page_folder_name).resolve()
+
+    if page_path == Path(page_path.anchor):
+        raise ValueError(f"Refusing to delete root directory: {page_path}")
+
+    if page_path.exists():
+        shutil.rmtree(page_path)
+
+    page_path.mkdir(parents=True, exist_ok=True)
+
+    out_pdf_path = page_path / f"{page_folder_name}.pdf"
+
+    with fitz.open() as single_page_doc:
+        single_page_doc.insert_pdf(
+            pdf_doc,
+            from_page=zero_based_index,
+            to_page=zero_based_index,
+        )
+        single_page_doc.save(out_pdf_path)
+
+    return out_pdf_path
+
+
 def render_page_image(pdf_path: Path) -> Path:
     """Render a single-page PDF as a medium-resolution PNG for LLM input."""
     image_path = pdf_path.with_suffix(".png")
     with fitz.open(pdf_path) as pdf_doc:
-        # 144 DPI provides a useful balance between legibility and image size.
-        pdf_doc[0].get_pixmap(dpi=144).save(image_path)
+        pdf_doc[0].get_pixmap(dpi=RENDER_DPI).save(image_path)
     return image_path
 
 
@@ -309,26 +367,7 @@ def save_bbox_artifacts(
 
 
 
-'''
-Command line args
-'''
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Render PDF pages to PNG and export their structure as JSON."
-    )
-    parser.add_argument("--pdf", required=True, help="Full path of the input PDF file.")
-    parser.add_argument(
-        "--output", required=True,
-        help="Destination folder where the resulting JSON, TOC, and artifacts will be saved.",
-    )
-    parser.add_argument(
-        "--range", nargs="+", type=int, metavar="PAGE", default=None,
-        help=(
-            "Physical page range (1-based, inclusive): use --range START END, "
-            "or --range START to process from START through the final page."
-        ),
-    )
-    return parser.parse_args()
+
 
 
 def validate_inputs(
@@ -336,36 +375,72 @@ def validate_inputs(
     output_raw: str,
     range_values: list[int] | None,
 ) -> tuple[Path, Path, pymupdf.Document, tuple[int, int] | None, int]:
+    """Validate CLI inputs, open the source PDF, and ensure the output folder exists.
 
+    Resolves the input PDF and output directory paths, opens the PDF document to
+    determine its total page count, validates any optional 1-based inclusive
+    page range (``[start]`` or ``[start, end]``), and creates the output
+    directory tree. If validation or directory creation fails after opening the
+    PDF, the document handle is closed before re-raising the exception.
+
+    Args:
+        pdf_raw: Raw input PDF path string (supports ``~`` user expansion).
+        output_raw: Raw output directory path string (supports ``~`` expansion).
+        range_values: Optional list of one or two 1-based physical page numbers
+            representing ``[start]`` (open-ended up to ``total_pages``) or
+            ``[start, end]`` inclusive, or ``None`` to process all pages.
+
+    Returns:
+        A 5-tuple ``(pdf_path, output_path, pdf_doc, validated_range, total_pages)``
+        where:
+            - ``pdf_path`` (Path): Resolved path to the input PDF file.
+            - ``output_path`` (Path): Resolved path to the created output directory.
+            - ``pdf_doc`` (pymupdf.Document): Open document handle owned by the
+              caller, which must be closed when no longer needed.
+            - ``validated_range`` (tuple[int, int] | None): Normalized inclusive
+              ``(start_page, end_page)`` tuple, or ``None`` if no range was
+              specified.
+            - ``total_pages`` (int): Total number of physical pages in the PDF.
+
+    Raises:
+        FileNotFoundError: If ``pdf_raw`` does not exist.
+        pymupdf.FileDataError: If the target file is not a valid or supported PDF.
+        ValueError: If ``range_values`` has an invalid length or out-of-bounds
+            or inverted page numbers.
+        OSError: If opening the PDF or creating ``output_path`` fails due to I/O
+            or permission errors.
+    """
     pdf_path = Path(pdf_raw).expanduser().resolve()
     pdf_doc, total_pages = open_pdf_document(pdf_path)
 
-    validated_range: tuple[int, int] | None = None
-    if range_values is not None:
-        if len(range_values) not in (1, 2):
-            raise ValueError("--range requires one or two integers: start [end] (e.g. --range 2 6).")
-        start_page = range_values[0]
-        end_page = range_values[1] if len(range_values) == 2 else total_pages
-        if start_page < 1:
-            raise ValueError(f"The start page (min={start_page}) must be greater than or equal to 1.")
-        if start_page > total_pages:
-            raise ValueError(
-                f"The start page (min={start_page}) exceeds the total number of pages in the PDF ({total_pages})."
-            )
-        if end_page < 1:
-            raise ValueError(f"The end page (max={end_page}) must be greater than or equal to 1.")
-        if start_page > end_page:
-            raise ValueError(f"Invalid range: min ({start_page}) cannot be greater than max ({end_page}).")
-        if end_page > total_pages:
-            raise ValueError(
-                f"The end page (max={end_page}) exceeds the total number of pages in the PDF ({total_pages})."
-            )
-        validated_range = (start_page, end_page)
+    try:
+        validated_range: tuple[int, int] | None = None
+        if range_values is not None:
+            if len(range_values) not in (1, 2):
+                raise ValueError("--range requires one or two integers: start [end] (e.g. --range 2 6).")
+            start_page = range_values[0]
+            end_page = range_values[1] if len(range_values) == 2 else total_pages
+            if start_page < 1:
+                raise ValueError(f"The start page (min={start_page}) must be greater than or equal to 1.")
+            if start_page > total_pages:
+                raise ValueError(
+                    f"The start page (min={start_page}) exceeds the total number of pages in the PDF ({total_pages})."
+                )
+            if start_page > end_page:
+                raise ValueError(f"Invalid range: min ({start_page}) cannot be greater than max ({end_page}).")
+            if end_page > total_pages:
+                raise ValueError(
+                    f"The end page (max={end_page}) exceeds the total number of pages in the PDF ({total_pages})."
+                )
+            validated_range = (start_page, end_page)
 
-    output_dir = Path(output_raw).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
+        output_path = Path(output_raw).expanduser().resolve()
+        output_path.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pdf_doc.close()
+        raise
 
-    return pdf_path, output_dir, pdf_doc, validated_range, total_pages
+    return pdf_path, output_path, pdf_doc, validated_range, total_pages
 
 
 '''
@@ -381,6 +456,8 @@ LLM_PROVIDER = "gemini"
 GEMINI_API_KEY = ""
 GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" # "gemini-3.5-flash-lite"
 
+# 144 DPI provides a useful balance between legibility and image size.
+RENDER_DPI = 144
 
 PROMPT = """
 Analyze the page image and detect only the major layout objects.
@@ -494,6 +571,19 @@ Return valid JSON only.
 
 
 def init_llm_client() -> str:
+    """Initialize the LLM client for the configured provider and return its model name.
+
+    Reads the module-level ``LLM_PROVIDER`` setting, instantiates and stores the
+    corresponding SDK client in the module-level ``client`` handle, and returns
+    the configured model identifier for subsequent page-layout requests.
+
+    Returns:
+        The model name string configured for the active provider (``QWEN_MODEL_NAME``
+        for ``"qwen"`` or ``GEMINI_MODEL_NAME`` for ``"gemini"``).
+
+    Raises:
+        ValueError: If ``LLM_PROVIDER`` is not a supported provider name.
+    """
     global client
     if LLM_PROVIDER == "qwen":
         import httpx
@@ -622,15 +712,8 @@ async def call_llm(image_path: Path, model_name: str) -> str:
             image_path,
             model_name,
         )
-    # if copilot_session is None:
-    #     raise RuntimeError("The GitHub Copilot session has not been initialized.")
-    # response = await copilot_session.send_and_wait(
-    #     "Analyze this PDF page image.\n\n" + PROMPT,
-    #     attachments=[{"type": "file", "path": str(image_path.resolve())}],
-    # )
-    # if response is None or not response.data.content:
-    #     raise RuntimeError("GitHub Copilot returned no content.")
-    # return re.sub(r"<think>.*?</think>", "", response.data.content, flags=re.DOTALL).strip()
+    
+    raise ValueError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
 
 
 def save_layout_artifacts(
@@ -762,21 +845,39 @@ def save_layout_artifacts(
 
 
 
-'''
-Main
-'''
+
 def main() -> int:
+    """Run the CLI pipeline to render PDF pages, detect layout objects, and export artifacts.
+
+    Parses command-line arguments, validates input paths and optional page ranges,
+    configures console and file logging, initializes the configured LLM client,
+    and processes each selected physical page sequentially via ``asyncio.run``:
+    extracts a single-page PDF and PNG render, queries the LLM for layout
+    bounding boxes, crops detected layout objects into image artifacts, and
+    writes per-page JSON results.
+
+    Returns:
+        Exit status code: ``0`` if conversion completes without unhandled errors,
+        or ``1`` if an exception occurs during validation, rendering, LLM calls,
+        or artifact export.
+
+    Raises:
+        SystemExit: Raised by ``parse_args`` when ``--help`` / ``-h`` is passed
+            or CLI arguments fail parsing.
+    """
     args = parse_args()
-    log_file = None
+    log_file: Path | None = None
+    pdf_doc = None
+
     try:
-        pdf_path, output_dir, pdf_doc, page_range, total_pages = validate_inputs(
+        pdf_path, output_path, pdf_doc, pages_range, total_pages = validate_inputs(
             pdf_raw=args.pdf,
             output_raw=args.output,
             range_values=args.range,
         )
-        
-        script_stem = Path(__file__).stem        
-        log_file = output_dir / f"{script_stem}.log"
+
+        script_stem = Path(__file__).stem
+        log_file = output_path / f"{script_stem}.log"
         logging.basicConfig(
             level=logging.WARNING,
             format="%(message)s",
@@ -784,58 +885,69 @@ def main() -> int:
                 logging.StreamHandler(),
                 logging.FileHandler(log_file, mode="w", encoding="utf-8"),
             ],
+            force=True,
         )
         logger.setLevel(logging.INFO)
 
+        range_label = (
+            f"{pages_range[0]} - {pages_range[1]}" if pages_range is not None else "all"
+        )
         logger.info("")
         logger.info("PDF file: %s", pdf_path)
         logger.info("Pages: %d", total_pages)
-        logger.info("Range: %d - %d" % page_range if page_range is not None else "Range: all")
+        logger.info("Range: %s", range_label)
 
         model_name = init_llm_client()
         logger.info("LLM provider: %s (%s)", LLM_PROVIDER, model_name)
-        
-        pages_dir = output_dir / "Pages"
+
+        pages_dir = output_path / "Pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
 
-        selected_range = page_range or (1, total_pages) 
-        #logger.info("Splitting selected PDF pages...")
-        #page_pdfs = split_pdf_pages(pdf_path, pages_dir, selected_range)
-        #logger.info("Generated %d one-page PDFs", len(page_pdfs))
+        start_page, end_page = pages_range or (1, total_pages)
 
         async def process_pages() -> None:
-            for page_index in selected_range:
-                png_bytes = extract_page_png_bytes(pdf_doc, page_index)
+            for page_index in range(start_page, end_page + 1):
                 logger.info("")
                 logger.info("Processing physical page %d/%d...", page_index, total_pages)
-                
-                image_path = pdf_path.with_suffix(".png") #render_page_image(page_pdf)
+
+                # Save the single-page PDF and PNG render for the current page. Call this function always before save_png_bytes()
+                pdf_page_path = save_pdf_page(
+                    pdf_doc=pdf_doc,
+                    page_number_1based=page_index,
+                    output_dir=output_path,
+                    pdf_stem=pdf_path.stem,
+                )
+                page_dir = pdf_page_path.parent
+                image_path = page_dir / f"{pdf_page_path.stem}.png"
+
+                png_bytes = extract_page_png_bytes(pdf_doc, page_index)
                 save_png_bytes(image_path, png_bytes)
                 logger.info("Rendered page PNG to %s", image_path)
-                
+
                 llm_response = await call_llm(image_path, model_name)
-                llm_json_path = page_pdf.with_name(f"{page_pdf.stem}_llm.json")
+                llm_json_path = page_dir / f"{pdf_page_path.stem}_layout_llm.json"
+
                 try:
                     parsed_response = json.loads(llm_response)
+                except json.JSONDecodeError as exc:
+                    logger.error(
+                        "Raw LLM response for page %d:\n%s",
+                        page_index,
+                        llm_response,
+                    )
+                    raise ValueError(
+                        f"LLM returned invalid JSON for physical page {page_index}: {exc}"
+                    ) from exc
 
-                    for obj in parsed_response.get("objects", []):
+                for obj in parsed_response.get("objects", []):
+                    if isinstance(obj, dict):
                         logger.info(
                             "OBJECT %-15s %s",
                             obj.get("type"),
-                            obj.get("bbox")
+                            obj.get("bbox"),
                         )
 
-                    save_layout_artifacts(
-                        image_path,
-                        parsed_response,
-                    )
-
-                            
-                except json.JSONDecodeError as exc:
-                    logger.error("Raw LLM response for page %d:\n%s", physical_page, llm_response)
-                    raise ValueError(f"LLM returned invalid JSON for physical page {physical_page}: {exc}") from exc
-
-                #save_bbox_artifacts(parsed_response, image_path, page_pdf, page_pdf.stem)
+                save_layout_artifacts(image_path, parsed_response)
 
                 llm_json_path.write_text(
                     json.dumps(parsed_response, indent=2, ensure_ascii=False),
@@ -846,12 +958,13 @@ def main() -> int:
         asyncio.run(process_pages())
 
     except Exception as exc:
-        logger.info("")
         logger.error("Error during conversion with LLM: %s", exc)
         if log_file is not None:
             logger.info("See %s.", log_file)
-        logger.info("")
         return 1
+    finally:
+        if pdf_doc is not None:
+            pdf_doc.close()
 
     logger.info("")
     logger.info("Conversion completed SUCCESSFULLY.")

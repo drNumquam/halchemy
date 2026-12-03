@@ -14,6 +14,8 @@ logger = logging.getLogger(__name__)
 from PIL import Image
 from google import genai
 from google.genai import types
+import httpx
+from openai import OpenAI
 
 '''
 Section headers
@@ -38,38 +40,131 @@ def is_valid_section_name(text: Any) -> bool:
 '''
 PyMuPDF
 '''
-def get_pdf_page_count(pdf_path: Path) -> int:
-    try:
-        with fitz.open(pdf_path) as pdf_doc:
-            page_count = pdf_doc.page_count
-            if page_count <= 0:
-                raise ValueError("The PDF does not contain any valid pages.")
-            return page_count
-    except Exception as exc:
-        raise ValueError(f"Unable to read the PDF '{pdf_path}': {exc}") from exc
+#def get_pdf_page_count(pdf_path: Path) -> int:
+#    try:
+#        with fitz.open(pdf_path) as pdf_doc:
+#            page_count = pdf_doc.page_count
+#            if page_count <= 0:
+#                raise ValueError("The PDF does not contain any valid pages.")
+#            return page_count
+#    except Exception as exc:
+#        raise ValueError(f"Unable to read the PDF '{pdf_path}': {exc}") from exc
+#
+#
+#def split_pdf_pages(
+#    pdf_path: Path,
+#    output_dir: Path,
+#    page_range: tuple[int, int],
+#) -> list[tuple[int, Path]]:
+#    """Split the selected physical pages into one-page PDFs."""
+#    output_dir.mkdir(parents=True, exist_ok=True)
+#    generated_files: list[tuple[int, Path]] = []
+#    start_page, end_page = page_range
+#    with fitz.open(pdf_path) as src_doc:
+#        for physical_page in range(start_page, end_page + 1):
+#            page_num = physical_page - 1
+#            page_name = f"{pdf_path.stem}_page_{physical_page:04d}"
+#            page_dir = output_dir / page_name
+#            page_dir.mkdir(parents=True, exist_ok=True)
+#            output_file = page_dir / f"{page_name}.pdf"
+#            with fitz.open() as dst_doc:
+#                dst_doc.insert_pdf(src_doc, from_page=page_num, to_page=page_num)
+#                dst_doc.save(output_file)
+#            generated_files.append((physical_page, output_file))
+#    return generated_files
+#
+#from pathlib import Path
+#import pymupdf
 
 
-def split_pdf_pages(
-    pdf_path: Path,
-    output_dir: Path,
-    page_range: tuple[int, int],
-) -> list[tuple[int, Path]]:
-    """Split the selected physical pages into one-page PDFs."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    generated_files: list[tuple[int, Path]] = []
-    start_page, end_page = page_range
-    with fitz.open(pdf_path) as src_doc:
-        for physical_page in range(start_page, end_page + 1):
-            page_num = physical_page - 1
-            page_name = f"{pdf_path.stem}_page_{physical_page:04d}"
-            page_dir = output_dir / page_name
-            page_dir.mkdir(parents=True, exist_ok=True)
-            output_file = page_dir / f"{page_name}.pdf"
-            with fitz.open() as dst_doc:
-                dst_doc.insert_pdf(src_doc, from_page=page_num, to_page=page_num)
-                dst_doc.save(output_file)
-            generated_files.append((physical_page, output_file))
-    return generated_files
+def open_pdf_document(pdf_path: Path) -> tuple[pymupdf.Document, int]:
+  """Open a PDF file with PyMuPDF and return the document handle and page count.
+
+    Note:
+        The caller owns the returned ``pymupdf.Document`` instance and is
+        responsible for closing it (for example via a ``with`` block or
+        ``doc.close()``) once page rendering completes.
+
+    Args:
+        pdf_path: Path to the target PDF file on disk.
+
+    Returns:
+        A tuple ``(doc, page_count)`` where ``doc`` is the open
+        ``pymupdf.Document`` instance and ``page_count`` is the total number of
+        physical pages (1-based count, equal to ``len(doc)``).
+
+    Raises:
+        FileNotFoundError: If ``pdf_path`` does not exist.
+        pymupdf.FileDataError: If the file is not a valid or supported PDF.
+        OSError: If opening the file fails due to I/O or permission errors.
+    """
+    # Open the PDF document; caller manages closing the returned handle.
+    doc = pymupdf.open(pdf_path)
+    # len(doc) matches the total count of physical pages in 1-based numbering.
+    return doc, len(doc)
+
+
+def extract_page_png_bytes(
+    doc: pymupdf.Document, 
+    page_number_1based: int, 
+    dpi: int = 150
+    ) -> bytes:
+    """Render a single physical PDF page to in-memory PNG bytes.
+
+    Uses a 1-based page index and an already open ``pymupdf.Document`` handle so
+    callers control document lifecycle and avoid repeated file I/O when
+    processing multiple pages.
+
+    Args:
+        doc: Open PyMuPDF document instance containing the target page.
+        page_number_1based: Target physical page number using 1-based indexing
+            (must be within ``1`` and ``len(doc)`` inclusive).
+        dpi: Rasterization resolution in dots per inch. Higher values increase
+            visual detail and memory/payload size.
+
+    Returns:
+        Raw PNG-encoded ``bytes`` representing the rendered page.
+
+    Raises:
+        IndexError: If ``page_number_1based`` falls outside the valid page
+            range of ``doc``.
+        RuntimeError: If PyMuPDF fails to render the page pixmap or encode PNG.
+    """
+    # Convert 1-based caller index to PyMuPDF's 0-based page sequence.    
+    page = doc[page_number_1based - 1]
+    return page.get_pixmap(dpi=dpi).tobytes("png")
+
+
+def save_png_bytes(
+    out_path: Path, 
+    png_bytes: bytes
+    ) -> Path:
+    """Persist PNG byte data to disk under a freshly recreated parent directory.
+
+    Warning:
+        If ``out_path.parent`` already exists, the entire directory tree and all
+        existing files within it are permanently removed before recreation. Do
+        not invoke this inside a per-page loop targeting a shared output folder,
+        or pass critical/project/working directories as ``out_path.parent``.
+
+    Args:
+        out_path: Target file path for the PNG image. Its parent directory will
+            be cleared and recreated if present.
+        png_bytes: Raw PNG-encoded image bytes to write to ``out_path``.
+
+    Returns:
+        The resolved ``out_path`` pointing to the written PNG file.
+
+    Raises:
+        OSError: If directory removal, creation, or file writing fails (e.g.,
+            permission errors, invalid path, or locked files).
+    """
+    parent_dir = out_path.parent
+    if parent_dir.exists():
+        shutil.rmtree(parent_dir)
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(png_bytes)
+    return out_path
 
 
 def render_page_image(pdf_path: Path) -> Path:
@@ -240,16 +335,11 @@ def validate_inputs(
     pdf_raw: str,
     output_raw: str,
     range_values: list[int] | None,
-) -> tuple[Path, Path, tuple[int, int] | None, int]:
-    pdf_path = Path(pdf_raw).expanduser().resolve()
-    if not pdf_path.exists():
-        raise FileNotFoundError(f"The PDF file does not exist: {pdf_path}")
-    if not pdf_path.is_file():
-        raise ValueError(f"The --pdf path does not point to a file: {pdf_path}")
-    if pdf_path.suffix.lower() != ".pdf":
-        raise ValueError(f"The specified file does not have a .pdf extension: {pdf_path}")
+) -> tuple[Path, Path, pymupdf.Document, tuple[int, int] | None, int]:
 
-    total_pages = get_pdf_page_count(pdf_path)
+    pdf_path = Path(pdf_raw).expanduser().resolve()
+    pdf_doc, total_pages = open_pdf_document(pdf_path)
+
     validated_range: tuple[int, int] | None = None
     if range_values is not None:
         if len(range_values) not in (1, 2):
@@ -273,10 +363,9 @@ def validate_inputs(
         validated_range = (start_page, end_page)
 
     output_dir = Path(output_raw).expanduser().resolve()
-    if output_dir.exists() and not output_dir.is_dir():
-        raise ValueError(f"The --output path already exists but is not a folder: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
-    return pdf_path, output_dir, validated_range, total_pages
+
+    return pdf_path, output_dir, pdf_doc, validated_range, total_pages
 
 
 '''
@@ -333,7 +422,7 @@ section_header
 - A document title, chapter title, section title or subsection title.
 - Usually larger, bolder or visually separated from body text.
 - A section_header is NEVER a text_block.
-- A section_header must never contain dot leaders, page numbers, or index references
+- A section_header must never contain dot leaders, page numbers, or index references: in this case save as text_block.
 
 text_block
 - One or more complete paragraphs of body text.
@@ -417,10 +506,7 @@ def init_llm_client() -> str:
             http_client=httpx.Client(trust_env=False, timeout=600.0),
         )
         return QWEN_MODEL_NAME
-    if LLM_PROVIDER == "copilot":
-        return COPILOT_MODEL_NAME
-    if LLM_PROVIDER == "inkling":
-        return INKLING_MODEL_NAME
+
     if LLM_PROVIDER == "gemini":
         client = genai.Client(
             api_key=GEMINI_API_KEY
@@ -527,7 +613,7 @@ def call_qwen_llm(image_path: Path, model_name: str) -> str:
     return cleaned
 
 
-async def call_llm(image_path: Path, model_name: str, copilot_session=None) -> str:
+async def call_llm(image_path: Path, model_name: str) -> str:
     if LLM_PROVIDER == "qwen":
         return await asyncio.to_thread(call_qwen_llm, image_path, model_name)
     if LLM_PROVIDER == "gemini":
@@ -536,24 +622,16 @@ async def call_llm(image_path: Path, model_name: str, copilot_session=None) -> s
             image_path,
             model_name,
         )
-    if copilot_session is None:
-        raise RuntimeError("The GitHub Copilot session has not been initialized.")
-    response = await copilot_session.send_and_wait(
-        "Analyze this PDF page image.\n\n" + PROMPT,
-        attachments=[{"type": "file", "path": str(image_path.resolve())}],
-    )
-    if response is None or not response.data.content:
-        raise RuntimeError("GitHub Copilot returned no content.")
-    return re.sub(r"<think>.*?</think>", "", response.data.content, flags=re.DOTALL).strip()
+    # if copilot_session is None:
+    #     raise RuntimeError("The GitHub Copilot session has not been initialized.")
+    # response = await copilot_session.send_and_wait(
+    #     "Analyze this PDF page image.\n\n" + PROMPT,
+    #     attachments=[{"type": "file", "path": str(image_path.resolve())}],
+    # )
+    # if response is None or not response.data.content:
+    #     raise RuntimeError("GitHub Copilot returned no content.")
+    # return re.sub(r"<think>.*?</think>", "", response.data.content, flags=re.DOTALL).strip()
 
-'''
-from pathlib import Path
-from PIL import Image
-import json
-import logging
-
-logger = logging.getLogger(__name__)
-'''
 
 def save_layout_artifacts(
     page_png: Path,
@@ -691,12 +769,13 @@ def main() -> int:
     args = parse_args()
     log_file = None
     try:
-        pdf_path, output_dir, page_range, total_pages = validate_inputs(
+        pdf_path, output_dir, pdf_doc, page_range, total_pages = validate_inputs(
             pdf_raw=args.pdf,
             output_raw=args.output,
             range_values=args.range,
         )
-        script_stem = Path(__file__).stem
+        
+        script_stem = Path(__file__).stem        
         log_file = output_dir / f"{script_stem}.log"
         logging.basicConfig(
             level=logging.WARNING,
@@ -715,20 +794,26 @@ def main() -> int:
 
         model_name = init_llm_client()
         logger.info("LLM provider: %s (%s)", LLM_PROVIDER, model_name)
+        
         pages_dir = output_dir / "Pages"
         pages_dir.mkdir(parents=True, exist_ok=True)
-        selected_range = page_range or (1, total_pages)
-        logger.info("Splitting selected PDF pages...")
-        page_pdfs = split_pdf_pages(pdf_path, pages_dir, selected_range)
-        logger.info("Generated %d one-page PDFs", len(page_pdfs))
 
-        async def process_pages(copilot_session=None) -> None:
-            for page_index, (physical_page, page_pdf) in enumerate(page_pdfs, start=1):
+        selected_range = page_range or (1, total_pages) 
+        #logger.info("Splitting selected PDF pages...")
+        #page_pdfs = split_pdf_pages(pdf_path, pages_dir, selected_range)
+        #logger.info("Generated %d one-page PDFs", len(page_pdfs))
+
+        async def process_pages() -> None:
+            for page_index in selected_range:
+                png_bytes = extract_page_png_bytes(pdf_doc, page_index)
                 logger.info("")
-                logger.info("Processing physical page %d (%d/%d)...", physical_page, page_index, len(page_pdfs))
-                image_path = render_page_image(page_pdf)
+                logger.info("Processing physical page %d/%d...", page_index, total_pages)
+                
+                image_path = pdf_path.with_suffix(".png") #render_page_image(page_pdf)
+                save_png_bytes(image_path, png_bytes)
                 logger.info("Rendered page PNG to %s", image_path)
-                llm_response = await call_llm(image_path, model_name, copilot_session)
+                
+                llm_response = await call_llm(image_path, model_name)
                 llm_json_path = page_pdf.with_name(f"{page_pdf.stem}_llm.json")
                 try:
                     parsed_response = json.loads(llm_response)
@@ -758,40 +843,15 @@ def main() -> int:
                 )
                 logger.info("Saved page JSON to %s", llm_json_path)
 
-        if LLM_PROVIDER == "qwen":
-            asyncio.run(process_pages())
-            #toc_lines = update_pages_and_write_toc(page_pdfs, output_dir, pdf_path.stem)
-            #logger.info("Generated %d total TOC entries", len(toc_lines))
-        elif LLM_PROVIDER == "gemini":
-            asyncio.run(process_pages())
-            #toc_lines = update_pages_and_write_toc(page_pdfs, output_dir, pdf_path.stem)
-            #logger.info("Generated %d total TOC entries", len(toc_lines))
-        else:
-            from copilot import CopilotClient
+        asyncio.run(process_pages())
 
-            async def process_with_copilot() -> None:
-                async with CopilotClient() as copilot_client:
-                    async with await copilot_client.create_session(model=model_name) as session:
-                        await process_pages(session)
-
-            asyncio.run(process_with_copilot())
-            #toc_lines = update_pages_and_write_toc(page_pdfs, output_dir, pdf_path.stem)
-            #logger.info("Generated %d total TOC entries", len(toc_lines))
-
-    except (FileNotFoundError, ValueError) as exc:
-        logger.info("")
-        logger.error("Validation error: %s", exc)
-        if log_file is not None:
-            logger.info("See %s.", log_file)
-        logger.info("")
-        return 1
     except Exception as exc:
         logger.info("")
         logger.error("Error during conversion with LLM: %s", exc)
         if log_file is not None:
             logger.info("See %s.", log_file)
         logger.info("")
-        return 2
+        return 1
 
     logger.info("")
     logger.info("Conversion completed SUCCESSFULLY.")

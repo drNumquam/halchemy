@@ -71,6 +71,9 @@ from google import genai
 from google.genai import types
 import httpx
 from openai import OpenAI
+from google import genai
+from google.genai import types
+from google.genai import errors as genai_errors   # <-- nuovo
 
 
 """
@@ -87,116 +90,68 @@ GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" # "gemini-3.5-flash-lite"
 # 144 DPI provides a useful balance between legibility and image size.
 RENDER_DPI = 144
 
-PROMPT = """
-Analyze the page image and detect only the major layout objects.
-
-Schema:
-
-{
-  "type": "page_layout",
-  "objects": [
-    {
-      "id": "OBJ_0001",
-      "type": "",
-      "bbox": [0,0,0,0]
-    }
-  ]
+LAYOUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "printed_page": {"type": ["string", "null"]},
+        "objects": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": ["table", "figure", "section_header", "text_block"],
+                    },
+                    "bbox": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                    },
+                },
+                "required": ["type", "bbox"],
+            },
+        },
+    },
+    "required": ["printed_page", "objects"],
 }
 
-Allowed types:
+PROMPT = """
+You are analyzing one page of a PDF document, provided as an image.
+Return the layout as JSON following the provided schema and nothing else:
 
-- table
-- figure
-- section_header
-- text_block
+{"printed_page": <string or null>, "objects": [{"type": "<type>", "bbox": [top, left, bottom, right]}]}
 
-Bounding boxes:
+printed_page
+- The page number printed in the top or bottom margin of the page, copied exactly as shown (e.g. "12", "iv", "12/26", "B3-230").
+- null if no page number is visible. Read it: never infer it and never count pages.
+- Do not confuse it with section numbers, dates, version numbers or document codes.
 
-[top,left,bottom,right]
+objects
+- List every visible object of the types below, in reading order (top to bottom, left to right).
+- If the page contains none, return "objects": [].
+- Do not invent objects that are not visible.
 
-Coordinates are normalized in the range 0-1000.
-A Bounding box must be a flat array of exactly four integers.
-Correct:
-"bbox": [100,200,300,400]
-Wrong:
-"bbox": [[100,200,300,400]]
+bbox
+- Normalized 0-1000 coordinates: 0 is the top/left edge of the page, 1000 the bottom/right edge.
+- Order: [top, left, bottom, right]. top < bottom and left < right.
+- The box must tightly enclose the object.
 
-Definitions:
+Types
+- section_header: the title of a document, chapter, section or subsection, located in the body of the page. Short, usually larger, bolder or visually separated from body text. Text in the top or bottom margin strip is never a section_header, even if it looks like a chapter title (e.g. "3. Functional Description" in small type in the top corner).
+- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes. Start a new text_block whenever a section_header, table or figure interrupts the text, and at every column break.
+- table: the table body only (rows and columns).
+- figure: a diagram, flowchart, schematic, chart, graph, illustration or image.
 
-section_header
-- A document title, chapter title, section title or subsection title.
-- Usually larger, bolder or visually separated from body text.
-- A section_header is NEVER a text_block.
-- A section_header must never contain dot leaders, page numbers, or index references: in this case save as text_block.
+Never return
+- Running headers and footers: any text inside the top or bottom margin strip of the page (roughly the top 8% and bottom 8%): chapter or document title, page number, company name, date, link, version. Decide by position, not by content: you only see one page, so do not wait to see repetition.
+- Captions of tables and figures, and footnotes.
+- Entries of listing pages (table of contents, list of figures, list of tables, index), i.e. lines with dot leaders, page numbers or index references. On such pages return only the page title as section_header.
+- The same region twice: every region has exactly one type.
 
-text_block
-- One or more complete paragraphs of body text.
-- Must contain sentences.
-- Must NOT contain:
-  - section headers
-  - table captions
-  - figure captions
-  - page headers
-  - page footers
-
-table
-- A structured table with rows and columns.
-- Include only the table body.
-- Exclude captions.
-
-figure
-- Any diagram, flowchart, schematic, chart, graph, illustration or image.
-- Include only the figure itself.
-- Exclude captions.
-
-Rules:
-
-- Detect all visible tables.
-- Detect all visible figures.
-- Detect all visible section headers.
-- Detect all visible text blocks.
-
-- Do NOT perform OCR.
-- Do NOT extract text.
-- Do NOT extract captions.
-- Do NOT infer hierarchy.
-- Do NOT create footnotes.
-- Do NOT create page numbers.
-
-A listing page is a page whose primary purpose is to list entries rather than present document content.
-Examples:
-- Table of Contents
-- List of Figures
-- List of Tables
-- Index pages
-On listing pages:
-- listing entries are NOT section_header objects
-- listing entries are NOT text_block objects
-- listing entries must not be returned
-- listing entries contain dot leaders, page numbers, or index references
-Only the page title may be returned as a section_header.
-
-Mutual exclusion:
-
-- An object can belong to only ONE type.
-- The same visual region must never be returned twice.
-- A section_header must never also appear as a text_block.
-- A caption must never be returned as a text_block.
-- A caption must never be returned as a figure.
-- A caption must never be returned as a table.
-
-Validation:
-
-For every bbox verify:
-
-- top < bottom
-- left < right
-
-The bbox must tightly enclose the object.
-
-Return valid JSON only.
+Apart from printed_page, do not transcribe any text.
 """
-
 
 
 def parse_args() -> argparse.Namespace:
@@ -550,6 +505,7 @@ def call_gemini_llm(
         config=types.GenerateContentConfig(
             temperature=0.0,
             response_mime_type="application/json",
+            response_json_schema=LAYOUT_SCHEMA,
         ),
     )
 
@@ -579,6 +535,7 @@ def call_gemini_llm(
             config=types.GenerateContentConfig(
                 temperature=0,
                 response_mime_type="application/json",
+                response_json_schema=LAYOUT_SCHEMA,
             ),
         )
 
@@ -676,12 +633,31 @@ async def call_llm(
             model_name
         )
     if LLM_PROVIDER == "gemini":
-        return await asyncio.to_thread(
-            call_gemini_llm,
-            client,
-            image_path,
-            model_name,
-        )
+        max_attempts = 10
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return await asyncio.to_thread(
+                    call_gemini_llm,
+                    client,
+                    image_path,
+                    model_name,
+                )
+            except genai_errors.APIError as exc:
+                msg = str(exc).upper()
+                busy = (
+                    getattr(exc, "code", None) in (429, 500, 503, 504)
+                    or "UNAVAILABLE" in msg
+                    or "OVERLOADED" in msg
+                )
+                if not busy or attempt == max_attempts:
+                    raise
+                logger.warning(
+                    "Gemini UNAVAILABLE/busy (%s). Attempt %d/%d, retrying in 6 secs...",
+                    getattr(exc, "code", "?"),
+                    attempt,
+                    max_attempts,
+                )
+                await asyncio.sleep(6)
     
     raise ValueError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
 
@@ -808,6 +784,15 @@ def save_layout_artifacts(
 
         crop.save(output_path)
 
+        # Add "url" (relative to the page JSON folder) right after "type"
+        url = output_path.relative_to(page_dir).as_posix()
+        items = [(k, v) for k, v in obj.items() if k != "url"]
+        obj.clear()
+        for k, v in items:
+            obj[k] = v
+            if k == "type":
+                obj["url"] = url
+
         logger.info(
             "OBJECT %-15s %-22s saved as %s",
             obj_type,
@@ -910,10 +895,26 @@ def main() -> int:
                         f"LLM returned invalid JSON for physical page {page_index}: {exc}"
                     ) from exc
 
+                parsed_response["objects"] = [
+                    {"id": f"OBJ_{i:04d}", **{k: v for k, v in obj.items() if k != "id"}}
+                    for i, obj in enumerate(parsed_response.get("objects", []), start=1)
+                    if isinstance(obj, dict)
+                ]
+
                 save_layout_artifacts(image_path, parsed_response)
 
+                printed = parsed_response.pop("printed_page", None)
+                printed = (str(printed).strip() or None) if printed is not None else None
+                rest = {k: v for k, v in parsed_response.items() if k != "type"}
+                page_json = {
+                    "type": "page",
+                    "physical_page": page_index,
+                    "printed_page": printed,
+                    **rest,
+                }
+
                 llm_json_path.write_text(
-                    json.dumps(parsed_response, indent=2, ensure_ascii=False),
+                    json.dumps(page_json, indent=2, ensure_ascii=False),
                     encoding="utf-8",
                 )
                 logger.info("Saved page JSON to %s", llm_json_path)
@@ -923,6 +924,7 @@ def main() -> int:
                     await asyncio.sleep(5)
 
         asyncio.run(process_pages())
+
 
     except Exception as exc:
         logger.error("Error during conversion with LLM: %s", exc)

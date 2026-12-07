@@ -86,9 +86,22 @@ QWEN_BASE_URL = "http://localhost:1234/v1"
 LLM_PROVIDER = "gemini"
 GEMINI_API_KEY = ""
 GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" # "gemini-3.5-flash-lite"
-
+RETRY_DELAY_SECONDS = 5  # Delay between retries for Gemini UNAVAILABLE/busy responses.
+NEXT_PAGE_DELAY_SECONDS = 4  # Delay between consecutive page requests to Gemini to respect free-tier rate limits.
 # 144 DPI provides a useful balance between legibility and image size.
 RENDER_DPI = 144
+
+OBJECT_TYPES = [
+    "section_header",
+    "text_block",
+    "table",
+    "figure",
+    "table_caption",
+    "figure_caption",
+    "table_note",
+    "figure_note",
+    "page_footnote",
+]
 
 LAYOUT_SCHEMA = {
     "type": "object",
@@ -99,10 +112,7 @@ LAYOUT_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "type": {
-                        "type": "string",
-                        "enum": ["table", "figure", "section_header", "text_block"],
-                    },
+                    "type": {"type": "string", "enum": OBJECT_TYPES},
                     "bbox": {
                         "type": "array",
                         "items": {"type": "integer"},
@@ -134,20 +144,36 @@ objects
 - Do not invent objects that are not visible.
 
 bbox
+- Check vertical alignment carefully: place top and bottom right on the actual text or grid/graphic edges of that object, never shifted onto an adjacent table border or caption.
 - Normalized 0-1000 coordinates: 0 is the top/left edge of the page, 1000 the bottom/right edge.
 - Order: [top, left, bottom, right]. top < bottom and left < right.
-- The box must tightly enclose the object.
+- The box must tightly enclose the object and nothing else.
 
 Types
-- section_header: the title of a document, chapter, section or subsection, located in the body of the page. Short, usually larger, bolder or visually separated from body text. Text in the top or bottom margin strip is never a section_header, even if it looks like a chapter title (e.g. "3. Functional Description" in small type in the top corner).
-- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes. Start a new text_block whenever a section_header, table or figure interrupts the text, and at every column break.
-- table: the table body only (rows and columns).
-- figure: a diagram, flowchart, schematic, chart, graph, illustration or image.
+
+Main content
+- section_header: the title of a document, chapter, section or subsection, located in the body of the page. Short, usually larger, bolder or visually separated from body text. Text in the top or bottom margin strip is never a section_header.
+- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes in the main text flow. Start a new text_block whenever a section_header, table, figure, caption or note interrupts the text, and at every column break.
+- table: the table body only (rows and columns, including its header row). It excludes its caption and its notes.
+- figure: a diagram, flowchart, schematic, chart, graph, illustration or image. It excludes its caption and its notes.
+
+Captions
+- table_caption: the title line of a table, directly above or below it (e.g. "Table 58. SPI characteristics(1)").
+- figure_caption: the title line of a figure, directly above or below it (e.g. "Figure 12. Block diagram").
+- A caption is only the title line itself (from the top of its letters to the bottom of its letters). Do not include table borders or the figure in its box.
+
+Notes
+Notes are small-print lines, usually in a smaller font than the body text, often numbered ("1.", "2.", "(1)") or starting with "Note:" or "*".
+- table_note: notes that belong to a table, placed directly below it (they explain the markers such as (1), (2) in the table cells or in its caption). Return one table_note per contiguous group of notes of the same table.
+- figure_note: notes that belong to a figure, placed directly below or beside it. Return one figure_note per contiguous group of notes of the same figure.
+- page_footnote: notes at the bottom of the page, above the footer strip, that refer to markers in the body text and are not attached to any table or figure. Return one page_footnote per contiguous group.
+- To choose between table_note, figure_note and page_footnote: look at what is immediately above the small-print lines. If it is a table, use table_note. If it is a figure, use figure_note. Otherwise use page_footnote.
+- Small-print text directly under a table or figure is never a text_block.
 
 Never return
-- Running headers and footers: any text inside the top or bottom margin strip of the page (roughly the top 8% and bottom 8%): chapter or document title, page number, company name, date, link, version. Decide by position, not by content: you only see one page, so do not wait to see repetition.
-- Captions of tables and figures, and footnotes.
+- Running headers and footers: any text inside the top or bottom margin strip of the page (roughly the top 8% and bottom 8%): chapter or document title, page number, company name, logo, date, link, version. Decide by position, not by content: you only see one page, so do not wait to see repetition.
 - Entries of listing pages (table of contents, list of figures, list of tables, index), i.e. lines with dot leaders, page numbers or index references. On such pages return only the page title as section_header.
+- A region that contains other returned regions. Return the smaller regions only.
 - The same region twice: every region has exactly one type.
 
 Apart from printed_page, do not transcribe any text.
@@ -652,12 +678,13 @@ async def call_llm(
                 if not busy or attempt == max_attempts:
                     raise
                 logger.warning(
-                    "Gemini UNAVAILABLE/busy (%s). Attempt %d/%d, retrying in 6 secs...",
+                    "Gemini UNAVAILABLE/busy (%s). Attempt %d/%d, retrying in %d secs...",
                     getattr(exc, "code", "?"),
                     attempt,
                     max_attempts,
+                    RETRY_DELAY_SECONDS
                 )
-                await asyncio.sleep(6)
+                await asyncio.sleep(RETRY_DELAY_SECONDS)
     
     raise ValueError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
 
@@ -691,10 +718,11 @@ def save_layout_artifacts(
     artifacts_dir = page_dir / "artifacts"
 
     object_to_folder = {
-        "table": "tables",
-        "figure": "figures",
-        "section_header": "section_headers",
-        "text_block": "text_blocks",
+        "table": "tables", "figure": "figures",
+        "section_header": "section_headers", "text_block": "text_blocks",
+        "table_caption": "table_captions", "figure_caption": "figure_captions",
+        "table_note": "table_notes", "figure_note": "figure_notes",
+        "page_footnote": "page_footnotes",
     }
 
     for folder in object_to_folder.values():
@@ -703,18 +731,14 @@ def save_layout_artifacts(
             exist_ok=True,
         )
 
-    counters = {
-        "table": 0,
-        "figure": 0,
-        "section_header": 0,
-        "text_block": 0,
-    }
+    counters = {obj_type: 0 for obj_type in object_to_folder}
 
     for obj in layout_json.get("objects", []):
 
         obj_type = obj.get("type")
 
         if obj_type not in object_to_folder:
+            logger.warning("Unknown object type skipped: %s", obj_type)
             continue
 
         bbox = obj.get("bbox")
@@ -920,8 +944,8 @@ def main() -> int:
                 logger.info("Saved page JSON to %s", llm_json_path)
 
                 if LLM_PROVIDER == "gemini" and page_index < end_page:
-                    logger.info("Waiting 5 secs before next request to LLM...")
-                    await asyncio.sleep(5)
+                    logger.info("Waiting %d secs before next request to LLM...", NEXT_PAGE_DELAY_SECONDS)
+                    await asyncio.sleep(NEXT_PAGE_DELAY_SECONDS)
 
         asyncio.run(process_pages())
 

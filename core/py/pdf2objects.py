@@ -66,7 +66,7 @@ import base64
 import math
 import logging
 logger = logging.getLogger(__name__)
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 from google import genai
 from google.genai import types
 import httpx
@@ -80,16 +80,17 @@ from google.genai import errors as genai_errors   # <-- nuovo
 Globals
 """
 LLM_PROVIDER = "qwen"  
-QWEN_MODEL_NAME = "qwen/qwen3.5-9b"
+QWEN_MODEL_NAME = "qwen/qwen3.5-9b" # "granite-vision-3.2-2b" #"qwen/qwen3.5-9b"
 QWEN_BASE_URL = "http://localhost:1234/v1"
 
 LLM_PROVIDER = "gemini"
 GEMINI_API_KEY = ""
-GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" # "gemini-3.5-flash-lite"
-RETRY_DELAY_SECONDS = 5  # Delay between retries for Gemini UNAVAILABLE/busy responses.
-NEXT_PAGE_DELAY_SECONDS = 4  # Delay between consecutive page requests to Gemini to respect free-tier rate limits.
+GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" #"gemini-3.5-flash" 
+RETRY_DELAY_SECONDS = 4  # Delay between retries for Gemini UNAVAILABLE/busy responses.
+NEXT_PAGE_DELAY_SECONDS = 3  # Delay between consecutive page requests to Gemini to respect free-tier rate limits.
+MAX_CONNECTION_ATTEMPTS = 15 # Maximum number of connection attempts for Gemini requests.
 # 144 DPI provides a useful balance between legibility and image size.
-RENDER_DPI = 144
+RENDER_DPI = 200  #144
 
 OBJECT_TYPES = [
     "section_header",
@@ -617,6 +618,14 @@ def call_qwen_llm(
         ],
         temperature=0.1,
         max_tokens=16384,
+        response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "pdf_page_layout",
+                        "schema": LAYOUT_SCHEMA,
+                        "strict": True,
+                    },
+                },
         extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         stream=False,
     )
@@ -659,8 +668,7 @@ async def call_llm(
             model_name
         )
     if LLM_PROVIDER == "gemini":
-        max_attempts = 10
-        for attempt in range(1, max_attempts + 1):
+        for attempt in range(1, MAX_CONNECTION_ATTEMPTS + 1):
             try:
                 return await asyncio.to_thread(
                     call_gemini_llm,
@@ -675,13 +683,13 @@ async def call_llm(
                     or "UNAVAILABLE" in msg
                     or "OVERLOADED" in msg
                 )
-                if not busy or attempt == max_attempts:
+                if not busy or attempt == MAX_CONNECTION_ATTEMPTS:
                     raise
                 logger.warning(
                     "Gemini UNAVAILABLE/busy (%s). Attempt %d/%d, retrying in %d secs...",
                     getattr(exc, "code", "?"),
                     attempt,
-                    max_attempts,
+                    MAX_CONNECTION_ATTEMPTS,
                     RETRY_DELAY_SECONDS
                 )
                 await asyncio.sleep(RETRY_DELAY_SECONDS)
@@ -692,27 +700,47 @@ async def call_llm(
 def save_layout_artifacts(
     page_png: Path,
     layout_json: dict,
-) -> None:
-    """Crop and save PNG image artifacts for all layout objects detected on a page.
+) -> Path:
+    """Crop and save PNG image artifacts and a debug overlay PNG for layout objects.
 
     Reads normalized bounding boxes in ``[top, left, bottom, right]`` format
     (range ``0..1000``) from ``layout_json["objects"]``, converts them to pixel
-    coordinates on ``page_png``, and saves each valid crop under
-    ``<page_dir>/artifacts/<category>/``. Objects with unsupported types or
-    degenerate bounding boxes are skipped with a warning.
+    coordinates on ``page_png``, saves each valid crop under
+    ``<page_dir>/artifacts/<category>/``, and writes a copy of the page image
+    with bounding boxes and labels drawn at ``<page_dir>/<stem>_debug.png``.
+    Objects with unsupported types or degenerate bounding boxes are skipped with
+    a warning.
 
     Args:
         page_png: Path to the rendered full-page PNG image.
         layout_json: Parsed LLM layout dictionary containing an ``"objects"``
             list of dicts with ``"type"`` and ``"bbox"`` keys.
 
+    Returns:
+        Path to the saved ``<stem>_debug.png`` image.
+
     Raises:
         FileNotFoundError: If ``page_png`` does not exist.
-        OSError: If creating artifact subdirectories or saving cropped PNG files
-            fails.
+        OSError: If creating artifact subdirectories or saving PNG files fails.
     """
-    image = Image.open(page_png)
+    image = Image.open(page_png).convert("RGB")
     img_w, img_h = image.size
+
+    debug_image = image.copy()
+    draw = ImageDraw.Draw(debug_image)
+    font = ImageFont.load_default()
+
+    type_colors = {
+        "section_header": "#E63946",
+        "text_block": "#2A9D8F",
+        "table": "#1D3557",
+        "figure": "#F4A261",
+        "table_caption": "#457B9D",
+        "figure_caption": "#E9C46A",
+        "table_note": "#6D597A",
+        "figure_note": "#B56576",
+        "page_footnote": "#8D99AE",
+    }
 
     page_dir = page_png.parent
     artifacts_dir = page_dir / "artifacts"
@@ -749,48 +777,20 @@ def save_layout_artifacts(
 
         top, left, bottom, right = bbox
 
-        px_left = max(
-            0,
-            int(left * img_w / 1000),
-        )
-
-        px_top = max(
-            0,
-            int(top * img_h / 1000),
-        )
-
-        px_right = min(
-            img_w,
-            int(right * img_w / 1000),
-        )
-
-        px_bottom = min(
-            img_h,
-            int(bottom * img_h / 1000),
-        )
+        px_left = max(0, int(left * img_w / 1000))
+        px_top = max(0, int(top * img_h / 1000))
+        px_right = min(img_w, int(right * img_w / 1000))
+        px_bottom = min(img_h, int(bottom * img_h / 1000))
 
         if px_right <= px_left:
-            logger.warning(
-                "Invalid bbox width: %s",
-                bbox,
-            )
+            logger.warning("Invalid bbox width: %s", bbox)
             continue
 
         if px_bottom <= px_top:
-            logger.warning(
-                "Invalid bbox height: %s",
-                bbox,
-            )
+            logger.warning("Invalid bbox height: %s", bbox)
             continue
 
-        crop = image.crop(
-            (
-                px_left,
-                px_top,
-                px_right,
-                px_bottom,
-            )
-        )
+        crop = image.crop((px_left, px_top, px_right, px_bottom))
 
         counters[obj_type] += 1
 
@@ -808,6 +808,23 @@ def save_layout_artifacts(
 
         crop.save(output_path)
 
+        color = type_colors.get(obj_type, "#FF0000")
+        draw.rectangle(
+            [(px_left, px_top), (px_right, px_bottom)],
+            outline=color,
+            width=3,
+        )
+        obj_id = obj.get("id", f"{counters[obj_type]:03d}")
+        label = f"{obj_id}: {obj_type}"
+        text_bbox = draw.textbbox((px_left, px_top), label, font=font)
+        label_y = max(0, px_top - (text_bbox[3] - text_bbox[1]) - 4)
+        bg_box = draw.textbbox((px_left, label_y), label, font=font)
+        draw.rectangle(
+            [bg_box[0] - 2, bg_box[1] - 1, bg_box[2] + 2, bg_box[3] + 1],
+            fill=color,
+        )
+        draw.text((px_left, label_y), label, fill="white", font=font)
+
         # Add "url" (relative to the page JSON folder) right after "type"
         url = output_path.relative_to(page_dir).as_posix()
         items = [(k, v) for k, v in obj.items() if k != "url"]
@@ -823,6 +840,11 @@ def save_layout_artifacts(
             bbox,
             output_path.name,
         )
+
+    debug_png_path = page_dir / f"{page_png.stem}_debug.png"
+    debug_image.save(debug_png_path)
+    logger.info("Saved debug PNG to %s", debug_png_path)
+    return debug_png_path
 
 
 def main() -> int:

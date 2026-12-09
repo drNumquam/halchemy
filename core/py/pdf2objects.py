@@ -151,14 +151,15 @@ bbox
 - Bounding boxes must tightly and fully enclose the object, including all visible content.
 - No character, line, border, or graphic element belonging to the object may lie outside its bounding box.
 - Separate objects must not have overlapping bounding boxes unless one is completely contained within the other.
+- For figures, the bounding box must cover the entire diagram, including the outermost labels, annotations, legends, callouts, arrows, connectors and embedded text that are part of the figure.
 
 Types
 
 Main content
-- section_header: the title of a document, chapter, section or subsection, located in the body of the page. Short, usually larger, bolder or visually separated from body text. Text in the top or bottom margin strip is never a section_header.
-- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes in the main text flow. Start a new text_block whenever a section_header, table, figure, caption or note interrupts the text, and at every column break.
+- section_header: the title of a document, chapter, section or subsection, located in the body of the page. Short, usually larger, bolder or visually separated from body text. Text in the top or bottom margin strip is never a section_header. Chapter identifiers such as "Section 1", "Section 2", "Chapter 3", "Part A" are not standalone section_header objects when accompanied by a title. Merge the identifier and the title into a single section_header.
+- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes in the main text flow. Start a new text_block whenever a section_header, table, figure, caption or note interrupts the text, and at every column break.Prefer under-segmentation to over-segmentation. When uncertain whether two adjacent text regions belong to the same text_block, merge them.
 - table: the table body only (rows and columns, including its header row). It excludes its caption and its notes.
-- figure: a diagram, flowchart, schematic, chart, graph, illustration or image. It excludes its caption and its notes.
+- figure: a diagram, flowchart, schematic, chart, graph, illustration or image. It excludes its caption and its notes. It includes all embedded labels, annotations, legends, callouts, arrows, connectors and embedded text that are part of the figure.
 
 Captions
 - table_caption: the complete caption of a table, directly above or below it (e.g. "Table 58. SPI characteristics(1)").
@@ -176,7 +177,7 @@ Notes are small-print lines, usually in a smaller font than the body text, often
 - Small-print text directly under a table or figure is never a text_block.
 
 Never return
-- Running headers and footers: any text inside the top or bottom margin strip of the page (roughly the top 8% and bottom 8%): chapter or document title, page number, company name, logo, date, link, version. Decide by position, not by content: you only see one page, so do not wait to see repetition.
+- Running headers and footers: any text inside the top or bottom margin strip of the page (roughly the top 8% and bottom 8%): chapter or document title, page number, company name, logo, date, link, version. Decide by position, not by content: you only see one page, so do not wait to see repetition. When uncertain, classify text near the boundary as running header/footer rather than section_header.
 - Entries of listing pages (table of contents, list of figures, list of tables, index), i.e. lines with dot leaders, page numbers or index references. On such pages return only the page title as section_header.
 - A region that contains other returned regions. Return the smaller regions only.
 - The same region twice: every region has exactly one type.

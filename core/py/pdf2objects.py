@@ -157,7 +157,7 @@ Types
 
 Main content
 - section_header: the title of a document, chapter, section or subsection, located in the body of the page. Short, usually larger, bolder or visually separated from body text. Text in the top or bottom margin strip is never a section_header. Chapter identifiers such as "Section 1", "Section 2", "Chapter 3", "Part A" are not standalone section_header objects when accompanied by a title. Merge the identifier and the title into a single section_header.
-- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes in the main text flow. Start a new text_block whenever a section_header, table, figure, caption or note interrupts the text, and at every column break.Prefer under-segmentation to over-segmentation. When uncertain whether two adjacent text regions belong to the same text_block, merge them.
+- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes in the main text flow. Start a new text_block whenever a section_header, table, figure, caption or note interrupts the text, and at every column break.
 - table: the table body only (rows and columns, including its header row). It excludes its caption and its notes.
 - figure: a diagram, flowchart, schematic, chart, graph, illustration or image. It excludes its caption and its notes. It includes all embedded labels, annotations, legends, callouts, arrows, connectors and embedded text that are part of the figure.
 

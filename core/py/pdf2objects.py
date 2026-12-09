@@ -145,10 +145,12 @@ objects
 - Do not invent objects that are not visible.
 
 bbox
-- Check vertical alignment carefully: place top and bottom right on the actual text or grid/graphic edges of that object, never shifted onto an adjacent table border or caption.
+- Check alignment carefully: place box edges on the actual text, grid, or graphic boundaries of the object, never on adjacent content.
 - Normalized 0-1000 coordinates: 0 is the top/left edge of the page, 1000 the bottom/right edge.
 - Order: [top, left, bottom, right]. top < bottom and left < right.
-- The box must tightly enclose the object and nothing else.
+- Bounding boxes must tightly and fully enclose the object, including all visible content.
+- No character, line, border, or graphic element belonging to the object may lie outside its bounding box.
+- Separate objects must not have overlapping bounding boxes unless one is completely contained within the other.
 
 Types
 
@@ -159,9 +161,11 @@ Main content
 - figure: a diagram, flowchart, schematic, chart, graph, illustration or image. It excludes its caption and its notes.
 
 Captions
-- table_caption: the title line of a table, directly above or below it (e.g. "Table 58. SPI characteristics(1)").
-- figure_caption: the title line of a figure, directly above or below it (e.g. "Figure 12. Block diagram").
-- A caption is only the title line itself (from the top of its letters to the bottom of its letters). Do not include table borders or the figure in its box.
+- table_caption: the complete caption of a table, directly above or below it (e.g. "Table 58. SPI characteristics(1)").
+- figure_caption: the complete caption of a figure, directly above or below it (e.g. "Figure 12. Block diagram").
+- A caption may span multiple consecutive lines.
+- Return a single caption object covering all caption lines.
+- Do not include table borders or the figure in the caption bounding box.
 
 Notes
 Notes are small-print lines, usually in a smaller font than the body text, often numbered ("1.", "2.", "(1)") or starting with "Note:" or "*".

@@ -141,6 +141,8 @@ LAYOUT_SCHEMA = {
     "required": ["printed_page", "objects"],
 }
 
+
+
 PROMPT = """
 You are analyzing one page of a PDF document, provided as an image.
 Return the layout as JSON following the provided schema and nothing else:
@@ -158,20 +160,17 @@ objects
 - Do not invent objects that are not visible.
 
 bbox
-- Check alignment carefully: place box edges on the actual text, grid, or graphic boundaries of the object, never on adjacent content.
-- Normalized 0-1000 coordinates: 0 is the top/left edge of the page, 1000 the bottom/right edge.
-- Order: [top, left, bottom, right]. top < bottom and left < right.
-- Bounding boxes must tightly and fully enclose the object, including all visible content.
-- No character, line, border, or graphic element belonging to the object may lie outside its bounding box or be clipped by it.
-- A bounding box must stop at the outermost visible content of the object. Small surrounding whitespace is acceptable, but no part of the object may be excluded.
-- Separate objects must not have overlapping bounding boxes unless one is completely contained within the other. Before returning the JSON, verify that all sibling objects are non-overlapping.
-- For figures, the bounding box must cover the entire diagram, including the outermost labels, annotations, legends, callouts, arrows, connectors and embedded text that are part of the figure. 
+- Format: normalized 0-1000 coordinates, 0 = top/left edge of the page, 1000 = bottom/right edge. Order: [top, left, bottom, right], with top < bottom and left < right.
+- Completeness first: the box must contain every part of the object, with nothing clipped on any side. For text, put the top edge just above the ascenders of the first line (including superscripts such as "(1)" or footnote markers), the bottom edge just below the descenders of the last line, the left edge just before the first glyph (including bullets), and the right edge at or beyond the right end of the longest line in the whole block, not just the first line, including final punctuation and closing parentheses. For figures, define the box from the outermost ink that belongs to the figure on each of the four sides, not from its main shape: text labels, legends, annotations and callouts placed outside the main drawing are part of the figure. Locate the extreme point on each side first, then place the edge just beyond it.
+- Then tightness: edges lie on the object's own boundaries, never on adjacent content, with a margin of at most 1-3 units.
+- No overlap: boxes of different objects must not overlap, unless one is fully contained in the other. If two objects are so close that completeness would make them overlap, place the shared edge in the middle of the gap.
+- Before answering, check that no two sibling boxes overlap and that every visible block of body text is covered by exactly one object.
 
 Types
 
 Main content
-- section_header: the title of a document, chapter, section or subsection, located in the body of the page. Short, usually larger, bolder or visually separated from body text. Text in the top or bottom margin strip is never a section_header. Chapter identifiers such as "Section 1", "Section 2", "Chapter 3", "Part A" are not standalone section_header objects when accompanied by a title. Merge the identifier and the title into a single section_header.
-- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes in the main text flow. Start a new text_block whenever a section_header, table, figure, caption or note interrupts the text, and at every column break.
+- section_header: a heading that starts with a section number or identifier (e.g. "3.11.2", "1.14.3", "Chapter 3", "Part A", "A.1"), merged with its title in a single object, or the main title of the whole document. It is located in the body of the page, never in the top or bottom margin strip. Decisive test: if the line has no section number or identifier, it is NOT a section_header, however prominent it looks. A bold, enlarged or isolated line without a number (a label, a field name, an entry name, a short title such as "Overview") belongs to the surrounding text_block.
+- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes in the main text flow. Merge into a single text_block everything that is consecutive body text at the same indentation level, including an introductory sentence and the list that follows it, and consecutive paragraphs separated only by normal spacing. Start a new text_block only when a section_header, table, figure, caption or note interrupts the text, or at a column break. A short unnumbered bold label (e.g. "TIM3", "TIM14") is part of the text_block of the paragraph that follows it, not a separate object and never left uncovered: the top edge of that text_block must start at the label, not at the first line of the paragraph. Every such label must be inside a box. Every visible line of body text must belong to exactly one text_block: never leave body text uncovered.
 - table: the table body only (rows and columns, including its header row). It excludes its caption and its notes.
 - figure: a diagram, flowchart, schematic, chart, graph, illustration, mechanical drawing or image. It excludes its caption and its notes. It includes all embedded labels, annotations, legends, callouts, arrows, connectors and embedded text that are part of the figure.
 

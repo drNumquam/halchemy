@@ -79,18 +79,31 @@ from google.genai import errors as genai_errors   # <-- nuovo
 """
 Globals
 """
-LLM_PROVIDER = "qwen"  
-QWEN_MODEL_NAME = "qwen/qwen3.5-9b" # "granite-vision-3.2-2b" #"qwen/qwen3.5-9b"
+RENDER_DPI = 200  #144
+
+
+QWEN_MODEL_NAME = "qwen/qwen3.5-9b" 
 QWEN_BASE_URL = "http://localhost:1234/v1"
 
-LLM_PROVIDER = "gemini"
+
 GEMINI_API_KEY = ""
-GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" #"gemini-3.5-flash" 
+GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" 
 RETRY_DELAY_SECONDS = 4  # Delay between retries for Gemini UNAVAILABLE/busy responses.
 NEXT_PAGE_DELAY_SECONDS = 3  # Delay between consecutive page requests to Gemini to respect free-tier rate limits.
 MAX_CONNECTION_ATTEMPTS = 15 # Maximum number of connection attempts for Gemini requests.
 # 144 DPI provides a useful balance between legibility and image size.
-RENDER_DPI = 200  #144
+RENDER_DPI = 300  #144
+
+
+NVIDIA_API_KEY = ""
+NVIDIA_MODEL_NAME = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+
+
+LLM_PROVIDER = "qwen"  
+LLM_PROVIDER = "nemotron"
+LLM_PROVIDER = "gemini"
+
 
 OBJECT_TYPES = [
     "section_header",
@@ -185,6 +198,7 @@ Never return
 
 Apart from printed_page, do not transcribe any text.
 """
+
 
 
 def parse_args() -> argparse.Namespace:
@@ -489,6 +503,13 @@ def init_llm_client() -> tuple[Any, str]:
         )
         return llm_client, GEMINI_MODEL_NAME
 
+    if LLM_PROVIDER == "nemotron":
+        llm_client = OpenAI(
+            base_url=NVIDIA_BASE_URL,
+            api_key=NVIDIA_API_KEY
+        )
+        return llm_client, NVIDIA_MODEL_NAME
+
     raise ValueError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
 
 
@@ -577,6 +598,72 @@ def call_gemini_llm(
         raise RuntimeError("Gemini returned empty text")
 
     return response.text.strip()
+
+
+def call_nemotron_llm(
+    client: genai.Client,
+    image_path: Path,
+    model_name: str,
+) -> str:
+    """Send a rendered page PNG to a Nemotron vision model for layout detection.
+
+    Reads ``image_path`` as raw PNG bytes and requests structured JSON output
+    using ``PROMPT`` at zero temperature. If Nemotron stops with a ``RECITATION``
+    finish reason, automatically retries once with a stricter JSON-only
+    instruction.
+
+    Args:
+        client: Initialized ``google.genai.Client`` instance.
+        image_path: Path to the rendered PNG image of the PDF page.
+        model_name: Identifier of the Nemotron model to invoke
+
+    Returns:
+        The stripped JSON response string returned by the Nemotron model.
+
+    Raises:
+        RuntimeError: If ``client`` is ``None`` or Nemotron returns empty text.
+        FileNotFoundError: If ``image_path`` does not exist.
+        OSError: If reading ``image_path`` from disk fails.
+        google.genai.errors.APIError: If the Nemotron API request fails.
+    """
+    if client is None:
+        raise RuntimeError(
+            "The Nemotron client is not configured."
+        )
+
+    import base64
+
+    image_b64 = base64.b64encode(
+        image_path.read_bytes()
+    ).decode("utf-8")
+
+    response = client.chat.completions.create(
+        model=model_name,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": PROMPT,
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:image/png;base64,{image_b64}"
+                        },
+                    },
+                ],
+            }
+        ],
+        temperature=0.0,
+    )
+
+    if response.choices[0].message.content is None:
+        logger.error("Nemotron response: %s", response)
+        raise RuntimeError("Nemotron returned empty text")
+
+    return response.choices[0].message.content.strip()
 
 
 def call_qwen_llm(
@@ -699,7 +786,33 @@ async def call_llm(
                     RETRY_DELAY_SECONDS
                 )
                 await asyncio.sleep(RETRY_DELAY_SECONDS)
-    
+    if LLM_PROVIDER == "nemotron":
+        for attempt in range(1, MAX_CONNECTION_ATTEMPTS + 1):
+            try:
+                return await asyncio.to_thread(
+                    call_nemotron_llm,
+                    client,
+                    image_path,
+                    model_name,
+                )
+            except genai_errors.APIError as exc:
+                msg = str(exc).upper()
+                busy = (
+                    getattr(exc, "code", None) in (429, 500, 503, 504)
+                    or "UNAVAILABLE" in msg
+                    or "OVERLOADED" in msg
+                )
+                if not busy or attempt == MAX_CONNECTION_ATTEMPTS:
+                    raise
+                logger.warning(
+                    "Nemotron UNAVAILABLE/busy (%s). Attempt %d/%d, retrying in %d secs...",
+                    getattr(exc, "code", "?"),
+                    attempt,
+                    MAX_CONNECTION_ATTEMPTS,
+                    RETRY_DELAY_SECONDS
+                )
+                await asyncio.sleep(RETRY_DELAY_SECONDS)
+
     raise ValueError(f"Unsupported LLM_PROVIDER: {LLM_PROVIDER}")
 
 

@@ -200,6 +200,67 @@ Apart from printed_page, do not transcribe any text.
 
 
 
+PROMPT = """
+You are analyzing one page of a PDF document, provided as an image.
+Return the layout as JSON following the provided schema and nothing else:
+
+{"printed_page": <string or null>, "objects": [{"type": "<type>", "bbox": [top, left, bottom, right]}]}
+
+printed_page
+- The page number printed in the top or bottom margin of the page, copied exactly as shown (e.g. "12", "iv", "12/26", "B3-230").
+- null if no page number is visible. Read it: never infer it and never count pages.
+- Do not confuse it with section numbers, dates, version numbers or document codes.
+
+objects
+- List every visible object of the types below, in reading order (top to bottom, left to right).
+- If the page contains none, return "objects": [].
+- Do not invent objects that are not visible.
+
+bbox
+- Format: normalized 0-1000 coordinates, 0 = top/left edge of the page, 1000 = bottom/right edge. Order: [top, left, bottom, right], with top < bottom and left < right.
+- Completeness first: the box must contain every part of the object, with nothing clipped on any side. For text, put the top edge just above the ascenders of the first line (including superscripts such as "(1)" or footnote markers), the bottom edge just below the descenders of the last line, the left edge just before the first glyph (including bullets), and the right edge at or beyond the right end of the longest line in the whole block, not just the first line, including final punctuation and closing parentheses. For figures, define the box from the outermost ink that belongs to the figure on each of the four sides, not from its main shape: text labels, legends, annotations and callouts placed outside the main drawing are part of the figure. Locate the extreme point on each side first, then place the edge just beyond it.
+- When a block has a column of labels on the left side (a label/value layout), the left edge must include the whole label column. Never cut a label.
+- The right edge of a text_block is the right end of its longest line, taken over the whole block including the last line, plus a margin of 3-5 units. Never place an edge on a letter.
+- Then tightness: edges lie on the object's own boundaries, never on adjacent content, with a margin of at most 1-3 units.
+- No overlap: boxes of different objects must not overlap, unless one is fully contained in the other. If two objects are so close that completeness would make them overlap, place the shared edge in the middle of the gap.
+- Before answering, check that no two sibling boxes overlap, that no text_block box contains or crosses a table or figure box, and that every visible block of body text is covered by exactly one object.
+
+Types
+
+Main content
+- section_header: a heading that starts with a section number or identifier (e.g. "3.11.2", "1.14.3", "Chapter 3", "Part A", "A.1"), merged with its title in a single object, or the main title of the whole document. It is located in the body of the page, never in the top or bottom margin strip. Decisive test: if the line has no section number or identifier, it is NOT a section_header, however prominent it looks. A bold, enlarged or isolated line without a number (a label, a field name, an entry name, a short title such as "Overview") belongs to the surrounding text_block.
+- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes in the main text flow. Merge into a single text_block everything that is consecutive body text at the same indentation level, including an introductory sentence and the list that follows it, and consecutive paragraphs separated only by normal spacing. Start a new text_block only when a section_header, table, figure, caption or note interrupts the text, or at a column break. A short unnumbered bold label (e.g. "TIM3", "TIM14") is part of the text_block of the paragraph that follows it, not a separate object and never left uncovered: the top edge of that text_block must start at the label, not at the first line of the paragraph. Every such label must be inside a box. Every visible line of body text must belong to exactly one text_block: never leave body text uncovered.
+- A text_block is one rectangle and must never contain a table or a figure. If a table or figure interrupts a run of text, return separate text_blocks: one ending just above it and one starting just below it. Never draw a single text_block around a group that includes a table or figure.
+- Text placed beside a table or figure (to its left or right) belongs to a separate text_block, not to the table or figure.
+- table: the table body only (rows and columns, including its header row). It excludes its caption and its notes. It includes the row labels or column labels that sit directly against its grid on the same row or column (labels aligned with the rows or columns of the grid). Short labels placed next to its cells, outside the grid, are part of the table too, not separate objects.
+- figure: a diagram, flowchart, schematic, chart, graph, illustration, mechanical drawing or image. It excludes its caption and its notes. It includes all embedded labels, annotations, legends, callouts, arrows, connectors and embedded text that are part of the figure. A figure must be a real diagram, chart, schematic, image or drawing: a box or frame containing only a word or short phrase, placed beside a table or aligned with its cells, is a label of that table, not a figure.
+
+Captions
+- table_caption: the complete caption of a table, directly above or below it (e.g. "Table 58. SPI characteristics(1)").
+- figure_caption: the complete caption of a figure, directly above or below it (e.g. "Figure 12. Block diagram").
+- A caption may span multiple consecutive lines.
+- Return a single caption object covering all caption lines.
+- Do not include table borders or the figure in the caption bounding box.
+
+Notes
+Notes are small-print lines, usually in a smaller font than the body text, often numbered ("1.", "2.", "(1)") or starting with "Note:" or "*".
+- table_note: notes that belong to a table, placed directly below it (they explain the markers such as (1), (2) in the table cells or in its caption). Return one table_note per contiguous group of notes of the same table.
+- figure_note: notes that belong to a figure, placed directly below or beside it. Return one figure_note per contiguous group of notes of the same figure.
+- page_footnote: notes at the bottom of the page, above the footer strip, that refer to markers in the body text and are not attached to any table or figure. Return one page_footnote per contiguous group.
+- To choose between table_note, figure_note and page_footnote: look at what is immediately above the small-print lines. If it is a table, use table_note. If it is a figure, use figure_note. Otherwise use page_footnote.
+- Small-print text directly under a table or figure is never a text_block.
+
+Never return
+- Running headers and footers: any text inside the top or bottom margin strip of the page (roughly the top 8% and bottom 8%): chapter or document title, page number, company name, logo, date, link, version. Decide by position, not by content: you only see one page, so do not wait to see repetition. When uncertain, classify text near the boundary as running header/footer rather than section_header.
+- Entries of listing pages (table of contents, list of figures, list of tables, index), i.e. lines with dot leaders, page numbers or index references. On such pages return only the page title as section_header if it appears in the main body area of the page, below the top margin strip.
+- A region that contains other returned regions. Return the smaller regions only.
+- The same region twice: every region has exactly one type.
+
+Apart from printed_page, do not transcribe any text.
+"""
+
+
+
 def parse_args() -> argparse.Namespace:
     """Parse CLI arguments for rendering PDF pages to PNG and exporting JSON artifacts.
 

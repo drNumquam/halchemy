@@ -84,7 +84,7 @@ MAX_CONNECTION_ATTEMPTS = 15  # Maximum attempts for transient Gemini errors (42
 MAX_VALIDATION_ATTEMPTS = 3  # Maximum LLM attempts when the returned tree is inconsistent.
 
 LAYOUT_JSON_SUFFIX = "_layout_llm.json"
-HIERARCHY_JSON_SUFFIX = "_hierarchy.json"  # appended to the layout JSON stem
+HIERARCHY_JSON_SUFFIX = "_hierarchy_llm.json"  # appended to the layout JSON stem
 
 
 OBJECT_TYPES = [
@@ -151,9 +151,6 @@ PAGE_SCHEMA = {
                 "url": {
                     "type": ["string", "null"]
                 },
-                "text": {
-                    "type": ["string", "null"]
-                }
             },
             "required": [
                 "id",
@@ -177,10 +174,6 @@ PAGE_SCHEMA = {
                 "level": {
                     "type": ["integer", "null"],
                     "minimum": 1
-                },
-
-                "text": {
-                    "type": ["string", "null"]
                 },
 
                 "url": {
@@ -221,6 +214,7 @@ Do NOT merge objects.
 Do NOT change object types.
 Do NOT rename object ids.
 Do NOT invent missing content.
+Do NOT extract or transcribe text from images.
 
 Your task is ONLY to organize the provided objects into the correct hierarchical structure and populate the JSON schema.
 
@@ -266,16 +260,6 @@ Section assignment rules:
 - A section_header at a deeper level belongs to the nearest preceding section_header with a lower level.
 - Objects visually located between two consecutive section headers usually belong to the first header unless a more specific subsection is present.
 - Use only the information visible on the provided page.
-
-Text extraction rules:
-
-- If the text of an object can be clearly read, populate the "text" field.
-- If the text cannot be reliably determined, use null.
-- Preserve the original wording exactly.
-- Do not summarize.
-- Do not rewrite.
-- Do not correct spelling.
-- Do not translate.
 
 URL rules:
 
@@ -357,7 +341,7 @@ class PageJob:
 
     @property
     def hierarchy_path(self) -> Path:
-        return self.layout_path.with_name(self.layout_path.stem + HIERARCHY_JSON_SUFFIX)
+        return self.page_dir / f"{self.stem}_hierarchy_llm.json"
 
 
 def parse_args() -> argparse.Namespace:
@@ -595,8 +579,8 @@ def _level_or_none(value: Any) -> int | None:
     return None
 
 
-def _caption_dict(src: dict[str, str], text: Any) -> dict[str, Any]:
-    return {"id": src["id"], "type": src["type"], "url": src["url"], "text": _text_or_none(text)}
+def _caption_dict(src: dict[str, str]) -> dict[str, Any]:
+    return {"id": src["id"], "type": src["type"], "url": src["url"]}
 
 
 def _normalize_nodes(
@@ -645,7 +629,6 @@ def _normalize_nodes(
                 level = (parent_level + 1) if parent_level else 1
                 issues.append(f"section_header {node_id} has no valid level (fallback {level})")
             out["level"] = level
-        out["text"] = _text_or_none(node.get("text"))
 
         # Caption field (tables and figures only).
         if obj_type in ("table", "figure"):
@@ -655,7 +638,7 @@ def _normalize_nodes(
                 cap_id = cap["id"]
                 if cap_id in known and cap_id not in seen and known[cap_id]["type"] == cap_type:
                     seen.add(cap_id)
-                    out["caption"] = _caption_dict(known[cap_id], cap.get("text"))
+                    out["caption"] = _caption_dict(known[cap_id])
                 else:
                     issues.append(f"invalid caption {cap_id!r} for {node_id}")
 
@@ -667,7 +650,7 @@ def _normalize_nodes(
             for kid in kids:
                 if kid["type"] == cap_type:
                     kids.remove(kid)
-                    out["caption"] = _caption_dict(kid, kid.get("text"))
+                    out["caption"] = _caption_dict(kid)
                     break
 
         allowed = ALLOWED_CHILDREN.get(obj_type, set())
@@ -720,7 +703,6 @@ def normalize_hierarchy(
             node = {"id": obj_id, "type": src["type"], "url": src["url"]}
             if src["type"] == "section_header":
                 node["level"] = 1
-            node["text"] = None
             tree.append(node)
 
     return tree, issues

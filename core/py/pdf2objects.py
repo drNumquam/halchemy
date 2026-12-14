@@ -87,7 +87,7 @@ QWEN_BASE_URL = "http://localhost:1234/v1"
 
 
 GEMINI_API_KEY = ""
-GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" 
+GEMINI_MODEL_NAME = "gemma-4-26b-a4b-it" #"gemini-3.5-flash-lite" 
 RETRY_DELAY_SECONDS = 4  # Delay between retries for Gemini UNAVAILABLE/busy responses.
 NEXT_PAGE_DELAY_SECONDS = 3  # Delay between consecutive page requests to Gemini to respect free-tier rate limits.
 MAX_CONNECTION_ATTEMPTS = 15 # Maximum number of connection attempts for Gemini requests.
@@ -169,8 +169,8 @@ bbox
 Types
 
 Main content
-- section_header: a heading that starts with a section number or identifier (e.g. "3.11.2", "1.14.3", "Chapter 3", "Part A", "A.1"), merged with its title in a single object, or the main title of the whole document. It is located in the body of the page, never in the top or bottom margin strip. Decisive test: if the line has no section number or identifier, it is NOT a section_header, however prominent it looks. A bold, enlarged or isolated line without a number (a label, a field name, an entry name, a short title such as "Overview") belongs to the surrounding text_block.
-- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, note or warning boxes in the main text flow. Merge into a single text_block everything that is consecutive body text at the same indentation level, including an introductory sentence and the list that follows it, and consecutive paragraphs separated only by normal spacing. Start a new text_block only when a section_header, table, figure, caption or note interrupts the text, or at a column break. A short unnumbered bold label (e.g. "TIM3", "TIM14") is part of the text_block of the paragraph that follows it, not a separate object and never left uncovered: the top edge of that text_block must start at the label, not at the first line of the paragraph. Every such label must be inside a box. Every visible line of body text must belong to exactly one text_block: never leave body text uncovered.
+- section_header: a heading that starts with a section number or identifier (e.g. "3.11.2", "1.14.3", "Chapter 3", "Part A", "A.1"), merged with its title in a single object, or the main title of the whole document. It is located in the body of the page, never in the top or bottom margin strip. Decisive test: if the line has no section number or identifier, it is NOT a section_header, however prominent it looks. A bold, enlarged or isolated line without a number (a label, a field name, an entry name, a short title such as "Overview") belongs to the surrounding text_block. A standalone Note or Warning box is always a text_block, never a section_header.
+- text_block: a contiguous run of body text: paragraphs, bulleted or numbered lists, standalone note or warning boxes in the main text flow, including their decorative icons. Merge into a single text_block everything that is consecutive body text at the same indentation level, including an introductory sentence and the list that follows it, and consecutive paragraphs separated only by normal spacing. Start a new text_block only when a section_header, table, figure, caption or note interrupts the text, or at a column break. A short unnumbered bold label (e.g. "TIM3", "TIM14") is part of the text_block of the paragraph that follows it, not a separate object and never left uncovered: the top edge of that text_block must start at the label, not at the first line of the paragraph. Every such label must be inside a box. Every visible line of body text must belong to exactly one text_block: never leave body text uncovered.
 - table: the table body only (rows and columns, including its header row). It excludes its caption and its notes.
 - figure: a diagram, flowchart, schematic, chart, graph, illustration, mechanical drawing or image. It excludes its caption and its notes. It includes all embedded labels, annotations, legends, callouts, arrows, connectors and embedded text that are part of the figure.
 
@@ -184,9 +184,9 @@ Captions
 Notes
 Notes are small-print lines, usually in a smaller font than the body text, often numbered ("1.", "2.", "(1)") or starting with "Note:" or "*".
 - table_note: notes that belong to a table, placed directly below it (they explain the markers such as (1), (2) in the table cells or in its caption). Return one table_note per contiguous group of notes of the same table.
-- figure_note: notes that belong to a figure, placed directly below or beside it. Return one figure_note per contiguous group of notes of the same figure.
+- figure_note: explanatory notes referring to an actual figure, placed directly below or beside it. A decorative icon does not count as a figure. Return one figure_note per contiguous group of notes of the same figure.
 - page_footnote: notes at the bottom of the page, above the footer strip, that refer to markers in the body text and are not attached to any table or figure. Return one page_footnote per contiguous group.
-- To choose between table_note, figure_note and page_footnote: look at what is immediately above the small-print lines. If it is a table, use table_note. If it is a figure, use figure_note. Otherwise use page_footnote.
+- First distinguish standalone note or warning boxes (text_block) from notes attached to tables or figures. For attached notes, use table_note if they belong to a table, figure_note if they belong to a figure, otherwise page_footnote for footnotes at the bottom of the page.
 - Small-print text directly under a table or figure is never a text_block.
 
 Never return

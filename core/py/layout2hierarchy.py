@@ -256,6 +256,7 @@ Section hierarchy rules:
 Section assignment rules:
 
 - A section_header is the parent of the content that logically belongs to that section.
+- Nested section_headers must be placed inside their nearest preceding ancestor section_header, preserving the hierarchy implied by section numbering.
 - Content continues to belong to a section until another section_header starts a new section at the same or higher hierarchy level.
 - A section_header at a deeper level belongs to the nearest preceding section_header with a lower level.
 - Objects visually located between two consecutive section headers usually belong to the first header unless a more specific subsection is present.

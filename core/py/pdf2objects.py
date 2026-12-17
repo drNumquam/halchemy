@@ -64,6 +64,7 @@ import pymupdf as fitz
 import asyncio
 import base64
 import math
+import uuid
 import logging
 logger = logging.getLogger(__name__)
 from PIL import Image, ImageDraw, ImageFont
@@ -87,7 +88,7 @@ QWEN_BASE_URL = "http://localhost:1234/v1"
 
 
 GEMINI_API_KEY = ""
-GEMINI_MODEL_NAME = "gemini-3.5-flash" # gemma-4-26b-a4b-it" #"gemini-3.5-flash-lite" 
+GEMINI_MODEL_NAME = "gemini-3.5-flash-lite" # gemma-4-26b-a4b-it" #"gemini-3.5-flash-lite" 
 RETRY_DELAY_SECONDS = 4  # Delay between retries for Gemini UNAVAILABLE/busy responses.
 NEXT_PAGE_DELAY_SECONDS = 3  # Delay between consecutive page requests to Gemini to respect free-tier rate limits.
 MAX_CONNECTION_ATTEMPTS = 15 # Maximum number of connection attempts for Gemini requests.
@@ -1045,7 +1046,7 @@ def main() -> int:
         pages_dir.mkdir(parents=True, exist_ok=True)
 
         start_page, end_page = pages_range or (1, total_pages)
-        object_counter = 0
+        #object_counter = 0
 
         async def process_pages() -> None:
             for page_index in range(start_page, end_page + 1):
@@ -1081,14 +1082,14 @@ def main() -> int:
                         f"LLM returned invalid JSON for physical page {page_index}: {exc}"
                     ) from exc
 
-                nonlocal object_counter
+                #nonlocal object_counter
 
                 objects = []
                 for obj in parsed_response.get("objects", []):
                     if isinstance(obj, dict):
-                        object_counter += 1
+                        #object_counter += 1
                         objects.append({
-                            "id": f"OBJ_{object_counter:04d}",
+                            "id": uuid.uuid4().hex, # f"OBJ_{object_counter:04d}",
                             **{k: v for k, v in obj.items() if k != "id"}
                         })
 

@@ -87,7 +87,7 @@ QWEN_BASE_URL = "http://localhost:1234/v1"
 
 
 GEMINI_API_KEY = ""
-GEMINI_MODEL_NAME = "gemma-4-26b-a4b-it" #"gemini-3.5-flash-lite" 
+GEMINI_MODEL_NAME = "gemini-3.5-flash" # gemma-4-26b-a4b-it" #"gemini-3.5-flash-lite" 
 RETRY_DELAY_SECONDS = 4  # Delay between retries for Gemini UNAVAILABLE/busy responses.
 NEXT_PAGE_DELAY_SECONDS = 3  # Delay between consecutive page requests to Gemini to respect free-tier rate limits.
 MAX_CONNECTION_ATTEMPTS = 15 # Maximum number of connection attempts for Gemini requests.
@@ -153,6 +153,7 @@ printed_page
 - The page number printed in the top or bottom margin of the page, copied exactly as shown (e.g. "12", "iv", "12/26", "B3-230").
 - null if no page number is visible. Read it: never infer it and never count pages.
 - Do not confuse it with section numbers, dates, version numbers or document codes.
+- Extract the printed page number even when it appears inside a running header or footer excluded from objects.
 
 objects
 - List every visible object of the types below, in reading order (top to bottom, left to right).
@@ -1044,6 +1045,7 @@ def main() -> int:
         pages_dir.mkdir(parents=True, exist_ok=True)
 
         start_page, end_page = pages_range or (1, total_pages)
+        object_counter = 0
 
         async def process_pages() -> None:
             for page_index in range(start_page, end_page + 1):
@@ -1079,11 +1081,18 @@ def main() -> int:
                         f"LLM returned invalid JSON for physical page {page_index}: {exc}"
                     ) from exc
 
-                parsed_response["objects"] = [
-                    {"id": f"OBJ_{i:04d}", **{k: v for k, v in obj.items() if k != "id"}}
-                    for i, obj in enumerate(parsed_response.get("objects", []), start=1)
-                    if isinstance(obj, dict)
-                ]
+                nonlocal object_counter
+
+                objects = []
+                for obj in parsed_response.get("objects", []):
+                    if isinstance(obj, dict):
+                        object_counter += 1
+                        objects.append({
+                            "id": f"OBJ_{object_counter:04d}",
+                            **{k: v for k, v in obj.items() if k != "id"}
+                        })
+
+                parsed_response["objects"] = objects
 
                 save_layout_artifacts(image_path, parsed_response)
 
@@ -1094,6 +1103,7 @@ def main() -> int:
                     "type": "page",
                     "physical_page": page_index,
                     "printed_page": printed,
+                    "url": image_path.name,
                     **rest,
                 }
 
